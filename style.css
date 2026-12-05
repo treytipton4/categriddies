@@ -186,7 +186,7 @@ input[type=text]:focus,select:focus{border-color:var(--ink);box-shadow:0 0 0 3px
 .xnums{grid-row:2;grid-column:3;display:grid;grid-template-columns:repeat(10,1fr);text-align:center;align-items:end}
 .xlab{grid-row:3;grid-column:3;display:flex;justify-content:space-between;align-items:center;font-weight:600;color:var(--x);font-size:.88rem;white-space:nowrap}
 .board{grid-row:1;grid-column:3;position:relative;display:grid;grid-template-columns:repeat(10,1fr);grid-template-rows:repeat(10,1fr);gap:3px;aspect-ratio:1;max-width:100%;container-type:inline-size}
-.phone .board{gap:2px}
+.phone .board{--g:2px;gap:var(--g)}
 .cell{position:relative;border-radius:6px;background:var(--cell);display:flex;flex-direction:column;align-items:center;justify-content:center;
   font-weight:700;color:#fff;font-size:2.15cqi;transition:transform .12s,box-shadow .12s;overflow:hidden;min-width:0;padding:0 2px;text-align:center}
 .phone .cell{border-radius:4px;font-size:3.6cqi}
@@ -207,7 +207,13 @@ input[type=text]:focus,select:focus{border-color:var(--ink);box-shadow:0 0 0 3px
 .tmark::before,.tglow::before{content:"";position:absolute;inset:-45%;background:conic-gradient(#e5484d,#f76b15,#ffb224,#2ea56b,#3bb7ee,#0d74e7,#8e4ec6,#ec4899,#e5484d);animation:spin 3.2s linear infinite}
 .tglow{position:absolute;width:15cqi;aspect-ratio:1;transform:translate(-50%,-50%);z-index:-1;border-radius:4cqi;overflow:hidden;pointer-events:none;filter:blur(1.4cqi);opacity:.75}
 .reveal .cell.tgt{z-index:3}
-.reveal .cell.tgt:not(.fill){background:var(--ink)}
+/* the answer square itself is filled with a slowly drifting rainbow (for the clue giver, and on the reveal when nobody landed on it) */
+.cell.tgt:not(.fill)::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:linear-gradient(135deg,#e5484d,#f76b15,#ffb224,#2ea56b,#3bb7ee,#0d74e7,#8e4ec6,#ec4899,#e5484d,#f76b15,#ffb224);background-size:220% 220%;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.35);animation:rbdrift 5s linear infinite}
+.board.wave .cell.tgt:not(.fill)::before{animation:rbdrift 5s linear infinite,rbin .25s var(--imp) both}
+@keyframes rbdrift{from{background-position:0% 0%}to{background-position:100% 100%}}
+@keyframes rbin{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
 .cell.tgt{box-shadow:none}
 /* ---------- the reveal, in 3D ----------
    The board stays flat; the answer's square (the rainbow frame) falls onto it from above with its shadow
@@ -222,7 +228,7 @@ input[type=text]:focus,select:focus{border-color:var(--ink);box-shadow:0 0 0 3px
 /* the square it lands on gets pressed in, then settles a little raised (an exact guess glows until it's hit) */
 .reveal .cell.tgt{transform:perspective(40cqi) translateZ(2.5cqi)}
 .board.wave .cell.tgt{animation:press .7s var(--imp) cubic-bezier(.3,1.4,.5,1) both}
-.board.wave .cell.tgt:not(.fill){animation:press .7s var(--imp) cubic-bezier(.3,1.4,.5,1) both,tfill .15s var(--imp) both}
+.board.wave .cell.tgt:not(.fill){animation:press .7s var(--imp) cubic-bezier(.3,1.4,.5,1) both}
 .board.wave .cell.tgt.fill:not(.late){animation:survive var(--imp) linear both,press .7s var(--imp) cubic-bezier(.3,1.4,.5,1) both}
 .board.wave .cell.tgt.late{animation:press .7s var(--imp) cubic-bezier(.3,1.4,.5,1) both,latein .4s var(--imp) ease both}
 /* the frame: starts around the whole board, closes in on the answer (slow, then faster), snaps on and bounces */
@@ -462,6 +468,9 @@ svg.av{width:1.25em;height:1.25em;fill:currentColor;stroke:none;flex:none;vertic
 .cell.fill.mine{box-shadow:inset 0 0 0 2px #fff,0 0 0 2px var(--ink),0 .45cqi .9cqi rgba(17,19,24,.22)}
 .reveal .cell.tgt:not(.fill){box-shadow:inset 0 -.55cqi 0 rgba(0,0,0,.4),inset 0 .3cqi 0 rgba(255,255,255,.12),0 1.4cqi 2.4cqi rgba(17,19,24,.35)}
 .reveal .cell.tgt.fill{box-shadow:inset 0 -.55cqi 0 rgba(0,0,0,.25),inset 0 .35cqi 0 rgba(255,255,255,.3),0 1.4cqi 2.4cqi rgba(17,19,24,.35)}
-.board{gap:.55cqi}
+/* --g is registered so it turns into a fixed length on the board; the answer frame uses it to centre on its square */
+@property --g{syntax:'<length>';inherits:true;initial-value:0px}
+.board{--g:.55cqi;gap:var(--g)}
+.phone .board{--g:2px}
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition:none!important}}

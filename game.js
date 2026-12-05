@@ -217,7 +217,9 @@ function gridHTML(o){
   }
   let star = "", boardStyle = "";
   if (T){
-    const L = (T[0]-.5)*10, Tp = (10-T[1]+.5)*10, pos = `left:${L}%;top:${Tp}%`;
+    // centre of the square, allowing for the gaps between squares (--g is the gap)
+    const L = (T[0]-.5)*10, Tp = (10-T[1]+.5)*10;
+    const pos = `left:calc(${L}% + ${((T[0]-5.5)/10).toFixed(2)} * var(--g,0px));top:calc(${Tp}% + ${((5.5-T[1])/10).toFixed(2)} * var(--g,0px))`;
     if (wave){
       boardStyle = `--pre:${o.pre||0}ms;--drop:${DROP_MS}ms;--imp:${revealImpact(T, o.pre||0)}ms`;
       // a burst of little squares in the logo colors
