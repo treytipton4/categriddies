@@ -21,24 +21,32 @@ Object.assign(ICONS, {
   plus:'<path d="M12 5v14M5 12h14"/>',
 });
 
-// Player characters: original line drawings, shown on your squares and in the standings.
+// Player characters: bold filled silhouettes with cut-out faces, so they still read at the size of a grid square.
+// Each is drawn in the text color on top of the player's color; the holes (eyes, mouths) show the player's color.
+const E = (x, y, r=1.25) => `M${x-r} ${y}a${r} ${r} 0 1 0 ${2*r} 0a${r} ${r} 0 1 0 ${-2*r} 0Z`;   // a round hole
+const H_ = d => `<path fill-rule="evenodd" d="${d}"/>`;                                           // a shape with holes
+const S_ = (d, w=2.2) => `<path d="${d}" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
 const AVATARS = {
-  fox:'<path d="M4 5l4 4h8l4-4v8a8 7 0 0 1-16 0z"/><circle cx="9.5" cy="13" r=".9"/><circle cx="14.5" cy="13" r=".9"/><path d="M11 16.5h2l-1 1z"/>',
-  owl:'<path d="M5 8a7 7 0 0 1 14 0v7a7 7 0 0 1-14 0zM6 3.5l2 3.5M18 3.5l-2 3.5"/><circle cx="9" cy="11" r="2.2"/><circle cx="15" cy="11" r="2.2"/><path d="m11 14.5 1 1.5 1-1.5"/>',
-  cat:'<path d="M4 9.5 5 4l4 3h6l4-3 1 5.5V13a8 7 0 0 1-16 0zM2.5 14H7M17 14h4.5"/><circle cx="9" cy="12" r=".9"/><circle cx="15" cy="12" r=".9"/><path d="M11 15h2l-1 1z"/>',
-  robot:'<rect x="5" y="7" width="14" height="12" rx="2.5"/><path d="M12 7V4M9.5 16h5M2.5 12h2.5M19 12h2.5"/><circle cx="12" cy="3" r="1"/><circle cx="9.5" cy="12" r="1.2"/><circle cx="14.5" cy="12" r="1.2"/>',
-  ghost:'<path d="M5 21V10a7 7 0 0 1 14 0v11l-2.3-1.8-2.4 1.8-2.3-1.8-2.3 1.8-2.4-1.8z"/><circle cx="9.5" cy="10" r="1"/><circle cx="14.5" cy="10" r="1"/>',
-  cactus:'<path d="M10 21V6a2 2 0 0 1 4 0v15M10 14H8a2 2 0 0 1-2-2V9M14 12h2a2 2 0 0 0 2-2V7M7 21h10"/>',
-  octopus:'<path d="M5 12a7 7 0 0 1 14 0v2H5zM6 14c0 3-2 4-2 6M9.5 14c0 3-1 4-1 6M14.5 14c0 3 1 4 1 6M18 14c0 3 2 4 2 6"/><circle cx="9.5" cy="10.5" r=".9"/><circle cx="14.5" cy="10.5" r=".9"/>',
-  frog:'<path d="M3 15a9 6 0 0 0 18 0c0-3-2-5-4-5.5a2.6 2.6 0 1 0-4.6-1.5h-.8A2.6 2.6 0 1 0 7 9.5C5 10 3 12 3 15zM8 15.5q4 3 8 0"/><circle cx="8.5" cy="7.8" r=".9"/><circle cx="15.5" cy="7.8" r=".9"/>',
-  whale:'<path d="M2 13c0 4 4 6 9 6 6 0 10-3 11-8-2 1-3 1-4 0 1-2 2-3 2-4-2 0-4 2-5 4-3-1-13-2-13 2zM8 8c0-2 1-3 2-3M8 8c0-2-1-3-2-3"/><circle cx="6.5" cy="13" r=".9"/>',
-  toast:'<path d="M5 21V10a4 4 0 0 1 1-7h12a4 4 0 0 1 1 7v11zM10 16q2 1.5 4 0"/><circle cx="9.5" cy="12.5" r=".9"/><circle cx="14.5" cy="12.5" r=".9"/>',
-  alien:'<path d="M12 3c5 0 8 3 8 7 0 5-4 11-8 11S4 15 4 10c0-4 3-7 8-7zM7 11c1-2 3-2 4 0-1 1.5-3 1.5-4 0zM13 11c1-2 3-2 4 0-1 1.5-3 1.5-4 0z"/>',
-  bear:'<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="13" r="7.5"/><circle cx="12" cy="15.5" r="2.5"/><circle cx="9" cy="11" r=".9"/><circle cx="15" cy="11" r=".9"/>',
-  penguin:'<path d="M12 3a6 6 0 0 0-6 6v7a6 5 0 0 0 12 0V9a6 6 0 0 0-6-6zM9 10a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM11 11l1 1 1-1M9 21h2M13 21h2"/>',
-  dino:'<path d="M4 20v-6a6 6 0 0 1 6-6h3V5a3 3 0 0 1 3-3h1a3 3 0 0 1 3 3v2a2 2 0 0 1-2 2h-2v5l3 3v3M8 20v-3M13 20v-3"/><circle cx="17" cy="4.6" r=".7"/>',
-  mushroom:'<path d="M3 11a9 7 0 0 1 18 0zM9 11v7a3 3 0 0 0 6 0v-7"/><circle cx="8" cy="7.5" r="1"/><circle cx="15" cy="6.5" r="1.2"/><circle cx="12" cy="9" r=".8"/>',
-  bee:'<path d="M6 13a6 5 0 0 1 12 0 6 5 0 0 1-12 0zM10 8.3v9.4M14 8.3v9.4M9 8c-2-4 1-6 3-3M15 8c2-4-1-6-3-3M18 13h2.5"/>',
+  // angular face with cheek tufts and a pointed snout (the cat is the round one)
+  fox: H_(`M3 2.5 8.4 7.6h7.2L21 2.5l.4 8.6 2.1 2.6-5.3 1.9L12 21.5l-6.2-5.9-5.3-1.9 2.1-2.6Z${E(8.7,12)}${E(15.3,12)}M10.5 15.6h3L12 17.6Z`),
+  cat: H_(`M3.6 10.4 4.4 3l5 4a10 10 0 0 1 5.2 0l5-4 .8 7.4C21.4 16 17.6 20.5 12 20.5S2.6 16 3.6 10.4Z${E(8.9,12.8)}${E(15.1,12.8)}M10.8 15.6h2.4L12 17Z`),
+  bear: `<circle cx="6" cy="6.2" r="3.2"/><circle cx="18" cy="6.2" r="3.2"/>` + H_(`M12 5a8 8 0 1 1 0 16 8 8 0 0 1 0-16Z${E(8.8,11.6,1.2)}${E(15.2,11.6,1.2)}${E(12,15.6,2.7)}`) + `<circle cx="12" cy="14.9" r="1.1"/>`,
+  bunny: `<rect x="6.6" y="1.5" width="4" height="11" rx="2"/><rect x="13.4" y="1.5" width="4" height="11" rx="2"/>` + H_(`M12 8.5a6.8 6.8 0 1 1 0 13.6 6.8 6.8 0 0 1 0-13.6Z${E(9.4,14.4,1.15)}${E(14.6,14.4,1.15)}M10.9 17.2h2.2L12 18.4Z`),
+  owl: H_(`M5 9.5C5 5.2 6.6 3.6 8.2 2.8l1.6 2.7a12 12 0 0 1 4.4 0l1.6-2.7C17.4 3.6 19 5.2 19 9.5v5.5c0 4-3 6.5-7 6.5s-7-2.5-7-6.5Z${E(9,11,2.9)}${E(15,11,2.9)}M10.9 14.6h2.2L12 16.4Z`) + `<circle cx="9" cy="11" r="1.3"/><circle cx="15" cy="11" r="1.3"/>`,
+  frog: H_(`${E(7.6,8.4,3.3)}${E(16.4,8.4,3.3)}${E(7.6,8.2,1.3)}${E(16.4,8.2,1.3)}`) + H_(`M2.4 15c0-3.4 3.8-5.6 9.6-5.6s9.6 2.2 9.6 5.6-3.8 5.8-9.6 5.8-9.6-2.4-9.6-5.8ZM7.6 15.4q4.4 3.2 8.8 0-4.4 1.8-8.8 0Z`),
+  ghost: H_(`M5 21.2V10a7 7 0 0 1 14 0v11.2l-2.3-1.9-2.4 1.9-2.3-1.9-2.3 1.9-2.4-1.9Z${E(9.4,10.4,1.4)}${E(14.6,10.4,1.4)}${E(12,14.6,1.05)}`),
+  robot: `<rect x="11.1" y="2.8" width="1.8" height="4.6" rx=".9"/><circle cx="12" cy="2.6" r="1.7"/><rect x="2.4" y="10.6" width="2.8" height="5" rx="1.2"/><rect x="18.8" y="10.6" width="2.8" height="5" rx="1.2"/>`
+    + H_(`M8 7h8a3 3 0 0 1 3 3v6.5a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V10a3 3 0 0 1 3-3ZM8 10.8h3v3H8ZM13 10.8h3v3h-3ZM9 15.8h6v1.5H9Z`),
+  alien: H_(`M12 2.8c5.6 0 8.6 3.6 8.6 7.8 0 5-4.4 10.6-8.6 10.6S3.4 15.6 3.4 10.6c0-4.2 3-7.8 8.6-7.8ZM6.2 10.8c1-2.4 4-2.3 4.9 1-2.2.9-4 .7-4.9-1ZM17.8 10.8c-1-2.4-4-2.3-4.9 1 2.2.9 4 .7 4.9-1ZM10.6 16.4q1.4.9 2.8 0-1.4 1.6-2.8 0Z`),
+  octopus: H_(`M4.4 14.4v-2a7.6 7.6 0 0 1 15.2 0v2Z${E(9.2,10.8,1.3)}${E(14.8,10.8,1.3)}`) + S_("M6 14.4c0 3-2 4-2 6.2M10 14.4c0 3-.8 4-.8 6.2M14 14.4c0 3 .8 4 .8 6.2M18 14.4c0 3 2 4 2 6.2", 2.3),
+  whale: H_(`M2 13.2C2 9.4 6 8.8 9.6 9.8c3.2.9 6 .5 8.2-1.7-.2-2 1-3.6 3.5-4.1-.6 2-.6 3.4 0 4.8 1.3.8 1 2.6.3 4.4-1.6 4.6-5.8 6.4-10.9 6.4C5.2 19.6 2 17.2 2 13.2Z${E(6.4,13.2,1.15)}M3.4 15.6q3.8 2.4 8 .6-4 1.1-8-.6Z`) + S_("M8.6 7c0-1.6 1-2.6 2.1-3.1M8.6 7c0-1.6-1-2.6-2.1-3.1", 1.8),
+  mushroom: H_(`M2.4 12C2.4 6.6 6.9 3 12 3s9.6 3.6 9.6 9Z${E(7.8,7.6,1.5)}${E(15.6,6.8,1.7)}${E(12,9.9,1.05)}`) + H_(`M8 13h8v4.4a4 4 0 0 1-8 0Z${E(10.4,15.8,.95)}${E(13.6,15.8,.95)}`),
+  cactus: `<path d="M9.6 15.4H7.2a2.6 2.6 0 0 1-2.6-2.6V9.4a1.3 1.3 0 0 1 2.6 0v3.4h2.4ZM14.4 13.2h2.4a2.6 2.6 0 0 0 2.6-2.6V7.4a1.3 1.3 0 0 0-2.6 0v3.2h-2.4Z"/><rect x="6.4" y="19" width="11.2" height="3" rx="1.2"/>`
+    + H_(`M9.4 20V6a2.6 2.6 0 0 1 5.2 0v14Z${E(11,9.6,.75)}${E(13,9.6,.75)}M10.8 12.2q1.2.8 2.4 0-1.2 1.3-2.4 0Z`),
+  chick: S_("M10.6 5.6Q10.4 3.2 8.8 2.6M12 5.2V2M13.4 5.6q.2-2.4 1.8-3", 1.7) + H_(`M12 5a8 8 0 1 1 0 16 8 8 0 0 1 0-16Z${E(9.3,11.4,1.2)}${E(14.7,11.4,1.2)}M10.4 13.8h3.2L12 16Z`),
+  toast: H_(`M5 21V10.6A4 4 0 0 1 6.2 3h11.6A4 4 0 0 1 19 10.6V21Z${E(9.4,12.4,1.2)}${E(14.6,12.4,1.2)}M9.8 15.4q2.2 2.2 4.4 0-2.2 1.2-4.4 0Z`),
+  cyclops: `<path d="M6.6 8.2 4.8 2.6l4.6 3.6ZM17.4 8.2l1.8-5.6-4.6 3.6Z"/>` + H_(`M4 12.4C4 7.8 7.6 5.2 12 5.2s8 2.6 8 7.2V20a1.4 1.4 0 0 1-1.4 1.4H5.4A1.4 1.4 0 0 1 4 20Z${E(12,11.6,3.3)}M8.6 16.4h6.8l-1 1.8H9.6Z`) + `<circle cx="12" cy="11.6" r="1.5"/>`,
 };
 const AV_KEYS = Object.keys(AVATARS);
-const avSvg = (k, cls="av") => `<svg class="${cls}" viewBox="0 0 24 24">${AVATARS[k]||AVATARS.fox}</svg>`;
+const AV_OLD = { penguin:"chick", dino:"cyclops", bee:"bunny" };   // characters that were renamed
+const avSvg = (k, cls="av") => `<svg class="${cls}" viewBox="0 0 24 24">${AVATARS[k] || AVATARS[AV_OLD[k]] || AVATARS.fox}</svg>`;

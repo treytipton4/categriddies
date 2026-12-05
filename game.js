@@ -1,29 +1,45 @@
 /* =====================================================================
    Categriddies Online
-   One page, three ways in:
+   One page, four ways in:
      - Big-screen host (iPad or TV): owns the game, shows the board.
      - Host and play (a phone): owns the game AND plays on the same phone.
      - Join (a phone): connects to the host with a room code.
+     - One device: pass-and-play on a single screen, no internet needed (Classic only).
    Phones talk straight to the host through PeerJS. The host is the single
    source of truth: phones send actions, the host sends each phone its own
    view of the game. A host-and-play phone talks to its own host in memory.
 
    Game types
      Classic: one clue giver per turn, everyone else votes where the clue lands.
-     Plot It: everyone names something for the category and places it, then
-              everyone votes for the best-placed answer.
+     Plot It: everyone gets a secret square (or picks one) and names something that
+              belongs there; then everyone places everyone else's answers. Answers are
+              revealed one at a time and scored like Classic: guessers by distance,
+              authors for every close guess.
    ===================================================================== */
 
 const PREFIX = "categriddies-v1-";
+// Extra STUN servers help phones find a direct route faster; the PeerJS TURN relay stays as the fallback.
+const PEER_OPTS = { debug: 1, config: { iceServers: [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] },
+  { urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"], username: "peerjs", credential: "peerjsp" },
+], sdpSemantics: "unified-plan" } };
+const NET_ERRORS = ["network","server-error","socket-error","socket-closed","disconnected"];
+const PING_MS = 4000, STALE_MS = 13000;
+// one id per device (survives closing the tab), so a player who reopens the link gets their seat back
+const DEV = (() => { try { let d = localStorage.getItem("cgo.dev"); if (!d){ d = "d" + Math.random().toString(36).slice(2,12); localStorage.setItem("cgo.dev", d); } return d; } catch(e){ return "d" + Math.random().toString(36).slice(2,12); } })();
 const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ";
+// 16 player colors, spread evenly around the wheel so no two are easy to confuse,
+// none near-black (they vanished against the dark UI) and none pure gold (that's the answer's color).
 const COLORS = [
-  "#e5484d","#e54d2e","#f76b15","#f5a524","#ffdc00","#99d52a","#46a758","#30a46c","#12a594","#00a2c7","#4cb4e7","#0090ff",
-  "#3e63dd","#6e56cf","#8e4ec6","#d6409f","#e93d82","#c2185b","#a35829","#a18072","#978365","#5b6574","#2b2e36","#111318"
+  "#e5484d", /* cherry */ "#f76b15", /* tangerine */ "#ffb224", /* amber */ "#8ccb2e", /* lime */
+  "#2ea56b", /* green  */ "#12a594", /* teal      */ "#5ed3c3", /* mint  */ "#3bb7ee", /* sky  */
+  "#0d74e7", /* blue   */ "#4f5bd5", /* indigo    */ "#8e4ec6", /* violet*/ "#ec4899", /* pink */
+  "#ff9ebb", /* rose   */ "#a0603a", /* cocoa     */ "#d9b88f", /* sand  */ "#5b6574", /* slate*/
 ];
-const DEFAULT_ORDER = ["#e5484d","#0090ff","#30a46c","#f5a524","#8e4ec6","#e93d82","#12a594","#f76b15","#ffdc00","#a35829","#5b6574","#99d52a"];
-const STAR_SVG = `<svg viewBox="0 0 48 48"><defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe27a"/><stop offset=".55" stop-color="#ffc21a"/><stop offset="1" stop-color="#f29a00"/></linearGradient></defs>
-  <path d="M24 3.5l6.1 13.2 14.4 1.7-10.6 9.9 2.8 14.3L24 35.4l-12.7 7.2 2.8-14.3L3.5 18.4l14.4-1.7z" fill="url(#sg)" stroke="#fff" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M24 9.5l4.3 9.3 10.1 1.2" fill="none" stroke="#fff6cf" stroke-width="2" stroke-linecap="round" opacity=".8"/></svg>`;
+// the first players get the most distinct colors
+const DEFAULT_ORDER = ["#0d74e7","#e5484d","#2ea56b","#ffb224","#8e4ec6","#3bb7ee","#ec4899","#f76b15","#12a594","#4f5bd5","#8ccb2e","#ff9ebb","#a0603a","#5ed3c3","#5b6574","#d9b88f"];
+// the colors the logo and the reveal animation cycle through
+const BRAND = ["#e5484d","#ffb224","#2ea56b","#3bb7ee","#0d74e7","#8e4ec6","#ec4899","#f76b15"];
 Object.assign(ICONS, {
   tv2:'<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
   mobile:'<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
@@ -34,8 +50,10 @@ Object.assign(ICONS, {
 // ---- tunable rules ----
 const RULES = {
   classic: { exact:5, one:3, two:1, giverPer:1, giverExact:2, giverBonus:3, betWin:1 },
-  plot:    { perVote:2, nailed:3, pickedWinner:1 },
-  pvoteSeconds: 45,
+  // Plot It scores exactly like Classic, once per answer: guessers by distance, the author for every close guess
+  plot:    { exact:5, one:3, two:1, authPer:1, authExact:2, authBonus:3 },
+  plotPre: 900,       // ms the guesses sit on the board before the rings start closing in
+  plotStep: 7800,     // ms each answer stays up before the next one is revealed
 };
 const GAME_LABEL = { classic:"Classic", plot:"Plot It" };
 const VOTE_INFO = {
@@ -53,13 +71,68 @@ const now = () => Date.now();
 const cheb = (a,b) => Math.max(Math.abs(a[0]-b[0]), Math.abs(a[1]-b[1]));
 const key = s => s.join("|");
 const shuffle = a => { a = a.slice(); for (let i=a.length-1;i>0;i--){ const j=rnd(i+1); [a[i],a[j]]=[a[j],a[i]]; } return a; };
-function textOn(hex){ const n = parseInt(hex.slice(1),16), r=n>>16, g=(n>>8)&255, b=n&255; return (.299*r+.587*g+.114*b) > 168 ? "#111318" : "#ffffff"; }
+function textOn(hex){ const n = parseInt(hex.slice(1),16), r=n>>16, g=(n>>8)&255, b=n&255; return (.299*r+.587*g+.114*b) > 150 ? "#111318" : "#ffffff"; }
 const store = {
   get(k, area="local"){ try { const v = (area==="session"?sessionStorage:localStorage).getItem(k); return v ? JSON.parse(v) : null; } catch(e){ return null; } },
   set(k, v, area="local"){ try { (area==="session"?sessionStorage:localStorage).setItem(k, JSON.stringify(v)); } catch(e){} },
   del(k){ try { localStorage.removeItem(k); } catch(e){} },
 };
-const brand = () => `<div class="brand"><div class="mark">${[0,1,2,3,4,5,6,7,8].map(i=>`<i class="${i===2?"on":i===4?"on2":i===6?"on3":""}"></i>`).join("")}</div>Categriddies</div>`;
+/* ---------------- the logo ----------------
+   A custom boxy wordmark. Every letter is built from rounded rectangles, so the holes in a, g and both d's are
+   perfect squares: little grid cells that light up in player colors. The i dots are cells too. Every so often
+   one cell gets "revealed" with the same ring the answer gets in the game. */
+const WORDMARK = (() => {
+  const r = 9;
+  const rr = (x, y, w, h, c) => { const [a,b,d,e] = c || [r,r,r,r];
+    return `M${x+a} ${y}H${x+w-b}${b?`A${b} ${b} 0 0 1 ${x+w} ${y+b}`:""}V${y+h-d}${d?`A${d} ${d} 0 0 1 ${x+w-d} ${y+h}`:""}H${x+e}${e?`A${e} ${e} 0 0 1 ${x} ${y+h-e}`:""}V${y+a}${a?`A${a} ${a} 0 0 1 ${x+a} ${y}`:""}Z`; };
+  // x-height runs from y=30 to the baseline at y=80; stems are 12 wide, bars 10 thick, counters 30x30
+  const sq = [2,2,2,2];
+  const G = {
+    c: { w:48, p:[[0,30,48,50]], k:[[12,40,48,30,[2,0,0,2]]] },
+    a: { w:60, p:[[0,30,54,50,[r,0,0,r]],[42,70,18,10,[0,3,3,0]]], k:[[12,40,30,30,sq]], cell:true },   // the tail keeps it from reading as an o
+    t: { w:34, p:[[5,13,12,67,[3,3,0,r]],[0,30,32,10,sq],[5,70,29,10,[0,2,2,r]]] },
+    e: { w:52, p:[[0,30,52,50]], k:[[12,40,28,13,sq],[12,63,60,7,[2,0,0,2]]] },
+    g: { w:54, p:[[0,30,54,50,[r,0,0,r]],[42,30,12,72,[0,0,r,0]],[0,92,54,10,[0,0,r,r]]], k:[[12,40,30,30,sq]], cell:true },
+    r: { w:36, p:[[0,30,12,50,[r,0,3,3]],[0,30,36,10,[r,4,4,0]]] },
+    i: { w:12, p:[[0,30,12,50,[3,3,3,3]]], dot:true },
+    d: { w:54, p:[[0,30,54,50,[r,0,0,r]],[42,8,12,72,[3,3,0,0]]], k:[[12,40,30,30,sq]], cell:true },
+    s: { w:50, p:[[0,30,50,50]], k:[[12,40,60,10,[2,0,0,2]],[-20,60,58,10,[0,2,2,0]]] },
+  };
+  let x = 0, pos = "", cut = "", cells = [];
+  for (const ch of "categriddies"){
+    const g = G[ch];
+    for (const [a,b,w,h,c] of g.p) pos += rr(x+a, b, w, h, c);
+    for (const [a,b,w,h,c] of g.k || []) cut += rr(x+a, b, w, h, c);
+    if (g.cell) cells.push([x+16, 44, 22]);
+    if (g.dot) cells.push([x, 12, 12]);
+    x += g.w + 9;
+  }
+  return { w: x - 9, pos, cut, cells };
+})();
+let logoState = ["#e5484d","#ffb224","#2ea56b","#0d74e7","#8e4ec6","#ec4899"];
+const wordmark = () => { const W = WORDMARK;
+  return `<svg class="wm" viewBox="-3 5 ${W.w+6} 100" role="img" aria-label="Categriddies">
+    <mask id="wmk" maskUnits="userSpaceOnUse" x="-10" y="0" width="${W.w+20}" height="110"><path fill="#fff" d="${W.pos}"/><path fill="#000" d="${W.cut}"/></mask>
+    <rect x="-10" y="0" width="${W.w+20}" height="110" fill="currentColor" mask="url(#wmk)"/>
+    ${W.cells.map(([x,y,s],i) => `<g class="lcg"><rect class="lr" x="${x-4}" y="${y-4}" width="${s+8}" height="${s+8}" rx="5"/><rect class="lc" x="${x}" y="${y}" width="${s}" height="${s}" rx="${s>15?3.5:2.5}" style="fill:${logoState[i]}"/></g>`).join("")}
+  </svg>`; };
+const brand = () => `<div class="brand">${wordmark()}</div>`;
+let logoN = 0;
+function logoTick(){
+  if (document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const wms = $$(".wm"); if (!wms.length) return;
+  logoN++;
+  const i = rnd(logoState.length); let c, tries = 0;
+  do { c = BRAND[rnd(BRAND.length)]; } while ((c === logoState[i] || (logoState.includes(c) && tries < 6)) && tries++ < 12);
+  logoState[i] = c;
+  const hit = logoN % 6 === 0 ? rnd(logoState.length) : -1;   // every few beats, "reveal" one cell
+  wms.forEach(w => {
+    const gs = w.querySelectorAll(".lcg"), el = gs[i] && gs[i].querySelector(".lc");
+    if (el){ el.style.fill = c; el.classList.remove("pop"); el.getBoundingClientRect(); el.classList.add("pop"); }
+    if (hit >= 0 && gs[hit]){ const g = gs[hit]; g.classList.remove("hit"); g.getBoundingClientRect(); g.classList.add("hit"); }
+  });
+}
+setInterval(logoTick, 1100);
 let toastT;
 function toast(msg){ const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(()=>t.hidden = true, 2600); }
 const joinUrl = code => location.origin + location.pathname + "#" + code;
@@ -84,7 +157,13 @@ const sfx = {
   join: () => [660,880].forEach((f,i)=>tone(f,.14,"sine",.08,i*.08)),
   plink: () => tone(740,.09,"sine",.07),
   go: () => [523,784].forEach((f,i)=>tone(f,.2,"triangle",.08,i*.1)),
-  drop: () => { tone(1400,.6,"sine",.05,0,300); tone(90,.25,"sine",.35,.63,45); [523,659,784].forEach((f,i)=>tone(f,.4,"sine",.07,.8+i*.08)); },
+  // one soft note per ring as the rings close in (rising up a pentatonic scale), then a shimmering chord
+  // a falling whistle, a thump when it lands, soft notes rippling outward, then the chord
+  drop: (T, pre=0) => { T = T || [5,5]; const mx = revealRings(T), p = pre/1000, t = revealImpact(T, pre) / 1000, scale = [1319,1175,1047,880,784,659,587,523,440,392];
+    tone(220, DROP_MS/1000, "sine", .03, p, 1100); tone(330, DROP_MS/1000, "triangle", .012, p, 1650);   // rising as it closes in
+    tone(85, .4, "sine", .38, t, 40); tone(2200, .06, "triangle", .03, t, 400);
+    for (let d = 1; d <= mx; d++) tone(scale[d-1] || 392, .18, "sine", .035 * (1 - d/(mx+2)), ringTime(T, d, pre) / 1000);
+    [523,659,784,1047,1568].forEach((f,i) => { tone(f,.9,"sine",.045,t+.12+i*.035); tone(f*1.004,.9,"triangle",.018,t+.12+i*.035); }); },
   pop: () => tone(520,.12,"triangle",.07),
   win: () => [523,659,784,1047].forEach((f,i)=>tone(f,.35,"sine",.09,i*.09)),
 };
@@ -93,52 +172,99 @@ const sfx = {
    SHARED: the grid
    items: [{x, y, color, html, mine, tentative, chips:[{color,av}]}]
    ===================================================================== */
+// The reveal: colored rings of squares close in on the answer from the edges of the board (the same rings
+// the scoring uses), then the answer square pops and a spinning rainbow frame settles around it.
+// The reveal: the rainbow frame starts around the whole board and closes in on the answer, speeding up as it
+// goes; when it snaps onto the answer square, the impact sends a ripple out across the tiles, ring by ring.
+const DROP_MS = 1700;       // how long the frame takes to close in
+const RIPPLE_MS = 85;       // delay between each ring of the ripple
+const revealRings = T => Math.max(T[0]-1, 10-T[0], T[1]-1, 10-T[1]);
+const revealImpact = (T, pre=0) => pre + DROP_MS;              // when the square hits the board
+// when the ripple reaches the ring at distance d
+const ringTime = (T, d, pre=0) => revealImpact(T, pre) + d * RIPPLE_MS;
 function gridHTML(o){
   const C = o.cat, T = o.target, byCell = {};
   for (const it of o.items || []) (byCell[it.x+","+it.y] = byCell[it.x+","+it.y] || []).push(it);
+  const wave = o.mode === "reveal" && o.drop && T, mx = T ? revealRings(T) : 0;
   let cells = "";
   for (let y=10; y>=1; y--) for (let x=1; x<=10; x++){
     const here = byCell[x+","+y] || [];
     let cls = "cell" + ((x+y)%2 ? " alt" : ""), style = "", inner = "";
-    if (o.mode === "reveal" && T){ const d = cheb([x,y],T); if (d===1) cls += " ring1"; else if (d===2) cls += " ring2"; }
+    const d = T ? cheb([x,y],T) : 0;
+    if (o.mode === "reveal" && T){ if (d===1) cls += " ring1"; else if (d===2) cls += " ring2"; }
+    if (wave){
+      // the ripple gets smaller as it spreads
+      style += `--wd:${ringTime(T, d, o.pre||0)}ms;--wl:650ms;--amp:${Math.max(.5, 3.4 - d*.38).toFixed(2)}cqi;--wc:${BRAND[d % BRAND.length]};`;
+    }
     if (here.length === 1){
-      const it = here[0]; style = `background:${it.color};color:${textOn(it.color)}`; inner = it.html; cls += " fill";
+      const it = here[0]; style += `background:${it.color};color:${textOn(it.color)}`; inner = it.html; cls += " fill";
     } else if (here.length > 1){
       const step = 100/here.length;
-      style = `background:linear-gradient(135deg,${here.map((it,k)=>`${it.color} ${k*step}% ${(k+1)*step}%`).join(",")});color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.55)`;
+      style += `background:linear-gradient(135deg,${here.map((it,k)=>`${it.color} ${k*step}% ${(k+1)*step}%`).join(",")});color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.55)`;
       inner = here.slice(0,3).map(it => it.html).join("") + (here.length>3?`<span class="nm">+${here.length-3}</span>`:"");
       cls += " fill multi";
     }
     const chips = here.flatMap(it => it.chips || []);
     if (chips.length) inner += `<span class="chips">${chips.map(c=>`<i style="background:${c.color}"></i>`).join("")}</span>`;
     if (here.some(it => it.mine)) cls += " mine";
+    if (here.some(it => it.late)) cls += " late";
+    if (here.length && here.every(it => it.faded)) cls += " faded";
     if (here.some(it => it.mine && it.tentative)) cls += " tentative";
     if (o.blocked && o.blocked.has(x+","+y)) cls += " taken";
     if (T && T[0]===x && T[1]===y) cls += " tgt";
     if (o.pop && o.pop[0]===x && o.pop[1]===y) cls += " pop";
     cells += `<div class="${cls}" data-x="${x}" data-y="${y}" style="${style}">${inner}</div>`;
   }
-  let star = "";
+  let star = "", boardStyle = "";
   if (T){
     const L = (T[0]-.5)*10, Tp = (10-T[1]+.5)*10, pos = `left:${L}%;top:${Tp}%`;
-    const settle = (byCell[T.join()] || []).length ? "--dx:3.4cqi;--dy:-3.4cqi;--s:.55;" : "";
-    star = (o.mode === "reveal" && o.drop ? `<div class="ripple go" style="${pos}"></div><div class="ripple go2" style="${pos}"></div>
-        <div class="burst" style="${pos}">${[0,1,2,3,4,5,6,7].map(k=>`<i style="--a:${k*45}deg"></i>`).join("")}</div>` : "")
-      + `<div class="pin ${o.drop?"drop":""}" style="${pos}${settle}">${STAR_SVG}</div>`;
+    if (wave){
+      boardStyle = `--pre:${o.pre||0}ms;--drop:${DROP_MS}ms;--imp:${revealImpact(T, o.pre||0)}ms`;
+      // a burst of little squares in the logo colors
+      star += `<div class="burst" style="${pos}">${Array.from({length:14}, (_,k) => { const a = k*(360/14) + rnd(14), dist = 7 + rnd(7), s = .9 + Math.random()*1.1;
+        return `<i style="--a:${a}deg;--r:${dist}cqi;--s:${s.toFixed(2)}cqi;--c:${BRAND[k % BRAND.length]};--rot:${rnd(360)}deg"></i>`; }).join("")}</div>`;
+    }
+    star += `<div class="tglow ${wave?"drop":""}" style="${pos}"></div><div class="tmark ${wave?"drop":""}" style="${pos}"></div>`;
   }
   const sh = id => o.edit ? `<button class="mini" data-act="${id}" aria-label="Shuffle this scale">${ic("shuffle")}</button>` : "";
   return `<div class="board-wrap ${o.mode==="reveal"?"reveal":""} ${o.mode==="reveal"&&!o.drop?"still":""}">
     <div class="ylab"><span class="edge">${esc(C.y[0])}</span>${sh("ry")}<span class="edge">${esc(C.y[1])} ↑</span></div>
     <div class="ynums">${[10,9,8,7,6,5,4,3,2,1].map(n=>`<div>${n}</div>`).join("")}</div>
-    <div class="board ${o.clickable?"clickable":""}" data-board>${cells}${star}</div>
+    <div class="board ${o.clickable?"clickable":""} ${wave?"wave":""}" data-board style="${boardStyle}">${cells}${star}</div>
     <div class="xnums">${[1,2,3,4,5,6,7,8,9,10].map(n=>`<div>${n}</div>`).join("")}</div>
     <div class="xlab"><span class="edge">${esc(C.x[0])}</span>${sh("rx")}<span class="edge">${esc(C.x[1])} →</span></div>
   </div>`;
 }
 const topicHTML = cat => `<div class="topic"><div class="ico">${ic(cat.ic)}</div><h2>${esc(cat.name)}</h2></div>`;
+// Suggestions: a "Need an idea?" button that opens a few ideas for the topic (only when the setting is on)
+function ideaBoxHTML(catName, list, hint){
+  if (!catName || typeof IDEAS === "undefined" || !(IDEAS[catName] || []).length) return "";
+  if (!list) return `<button class="btn sm ideab" data-idea-open>${ic("bulb")} Need an idea?</button>`;
+  return `<div class="ideas"><div class="ideas-head"><span class="label" style="margin:0">${ic("bulb")} Ideas</span>
+      <button class="btn sm" data-idea-more>${ic("shuffle")} More</button><button class="mini" data-idea-close aria-label="Hide ideas">${ic("x")}</button></div>
+    <div class="ideachips">${list.map(x => `<button data-idea="${esc(x)}">${esc(x)}</button>`).join("")}</div>
+    ${hint ? `<p class="muted small" style="margin:8px 0 0">${hint}</p>` : ""}</div>`;
+}
+// the category as a small label (the clue is the headline)
+const topicSmall = (cat, label="Category") => `<div class="topic sm"><div class="ico">${ic(cat.ic)}</div><div><small>${label}</small><b>${esc(cat.name)}</b></div></div>`;
 const axesHTML = cat => `<div class="cat-mini"><div class="axis x">${ic("h")}${esc(cat.x[0])} → ${esc(cat.x[1])}</div><div class="axis y">${ic("v")}${esc(cat.y[0])} → ${esc(cat.y[1])}</div></div>`;
 // label inside a square: character + name (big screen) or character only (phone)
 const personLabel = (p, compact) => compact ? `<span class="nm">${avSvg(p.av)}</span>` : `<span class="nm">${avSvg(p.av)} <span>${esc(p.name)}</span></span>`;
+const distBadge = d => d===0 ? `<span class="badge b0">Exact</span>` : d===1 ? `<span class="badge b1">1 away</span>` : d===2 ? `<span class="badge b2">2 away</span>` : d == null ? `<span class="badge">No guess</span>` : `<span class="badge">${d} away</span>`;
+// Plot It's board: answers already revealed sit on their squares (the map builds up); for the answer being
+// revealed now, everyone's guesses show, and the answer itself appears on its square when the rings land.
+function plotMapItems(revealed, textOf, pm, cur, compact){
+  const items = [], unknown = { color:"#5b6574", av:"fox", name:"?" };
+  const label = (id, p) => compact ? `<span class="nm">${avSvg(p.av)}</span>` : `<span class="nm ans">${esc(textOf(id))}</span>`;
+  revealed.forEach((r, i) => {
+    const p = pm[r.id] || unknown;
+    if (i !== cur){ items.push({ x:r.x, y:r.y, color:p.color, html:label(r.id, p), faded: cur >= 0 }); return; }
+    for (const [q, sq] of Object.entries(r.guesses || {})){ const g = pm[q]; if (g) items.push({ x:sq[0], y:sq[1], color:g.color, html:personLabel(g, compact) }); }
+    if (!Object.values(r.guesses || {}).some(s => s[0] === r.x && s[1] === r.y)) items.push({ x:r.x, y:r.y, color:p.color, html:label(r.id, p), late:true });
+  });
+  return items;
+}
+const pmapHost = () => Object.fromEntries(H.players.map(p => [p.pid, p]));
 
 /* =====================================================================
    HOST
@@ -148,21 +274,31 @@ let hostKind = null;               // "screen" | "play"
 let hostPeer = null, hostOnline = false, hostRetry = 0;
 const conns = new Map();           // pid -> connection (a PeerJS DataConnection, or the local in-memory one)
 let hostTickT = null, hostDrop = false, hostPop = null, kickArmed = null, wakeLock = null, lastReadOpen = false;
-let revealStep = 0, revealT = null; // Plot It: answers appear one by one on the big screen
 
 function newCode(){ let c=""; for (let i=0;i<4;i++) c += CODE_CHARS[rnd(CODE_CHARS.length)]; return c; }
 function freshHost(){
   return { code:newCode(), phase:"lobby", hostPid:null, players:[], custom:[],
-    settings:{ game:"classic", rounds:2, vote:"claim", limit:0, read:10, pick:false, plotLimit:60, packs:PACKS.map(p=>p.id) },
+    settings:{ game:"classic", rounds:2, vote:"claim", limit:0, read:10, pick:false, plotLimit:60, placeLimit:90, plotRounds:4, squares:"random", ideas:false, packs:PACKS.map(p=>p.id) },
     order:[], turn:0, total:0, cat:null, target:null, clue:"", votes:{}, bets:{}, gains:null, bonus:0, closest:[], betWinners:[],
-    readUntil:null, deadline:null, answers:{}, aorder:[], pv:{}, hot:{}, tally:null, history:[], awards:null };
+    readUntil:null, deadline:null, answers:{}, aorder:[], pg:{}, pglock:{}, rstep:0, stepAt:0, rres:null, history:[], awards:null };
 }
 const saveHost = () => store.set("cgo.host", H);
+// a game saved by an older version: fill in anything new, and drop a round that used the old Plot It voting
+function upgradeSaved(){
+  const f = freshHost();
+  H.settings = { ...f.settings, ...H.settings };
+  for (const k of ["pg","pglock","answers"]) if (!H[k] || typeof H[k] !== "object") H[k] = {};
+  if (!Array.isArray(H.aorder)) H.aorder = [];
+  if (H.phase === "pvote") H.phase = "pick";
+}
 const P = pid => H.players.find(p => p.pid === pid);
 const leaderPid = () => H.order.length ? H.order[H.turn % H.order.length] : null;
 const nextLeaderPid = () => H.order.length ? H.order[(H.turn+1) % H.order.length] : null;
 const guesserPids = () => H.players.map(p=>p.pid).filter(pid => pid !== leaderPid());
-const isOnline = pid => conns.has(pid) && conns.get(pid).open;
+// players we're actually waiting on: connected, or already in (someone who dropped shouldn't stall the round)
+const activeGuessers = () => guesserPids().filter(q => isOnline(q) || H.votes[q]);
+const activePlotters = () => H.players.map(p=>p.pid).filter(q => isOnline(q) || H.answers[q]);
+const isOnline = pid => { const c = conns.get(pid); return !!c && c.open && (c.local || now() - (c.lastSeen || 0) < STALE_MS); };
 const freeColor = () => DEFAULT_ORDER.concat(COLORS).find(c => !H.players.some(p=>p.color===c)) || COLORS[rnd(COLORS.length)];
 const freeAv = () => shuffle(AV_KEYS).find(a => !H.players.some(p=>p.av===a)) || AV_KEYS[rnd(AV_KEYS.length)];
 
@@ -190,7 +326,7 @@ function randomTarget(){ let t; do { t = [rnd(10)+1, rnd(10)+1]; } while (H.targ
 /* ---------- connection ---------- */
 function startHosting(kind, resume, me){
   hostKind = kind;
-  if (!resume) H = freshHost();
+  if (!resume){ H = freshHost(); stat("host-" + kind); } else upgradeSaved();
   store.set("cgo.hostKind", kind);
   if (kind === "play"){
     // this device is also a player: plug a local connection straight into the host
@@ -204,54 +340,77 @@ function startHosting(kind, resume, me){
   clearInterval(hostTickT); hostTickT = setInterval(hostTick, 250);
   hostBroadcast();
 }
+// Losing the signaling server does NOT break phones that are already connected (they talk to us directly),
+// so we only re-register with the server; the peer is rebuilt only if PeerJS destroyed it.
+let hostRetryT = null;
+function retryHost(ms){ clearTimeout(hostRetryT); hostRetryT = setTimeout(connectHost, ms); }
 function connectHost(){
-  if (hostPeer && !hostPeer.destroyed) hostPeer.destroy();
+  clearTimeout(hostRetryT);
+  if (!H) return;
+  if (hostPeer && !hostPeer.destroyed){
+    if (hostPeer.disconnected){ try { hostPeer.reconnect(); } catch(e){ hostPeer.destroy(); retryHost(500); } }
+    return;
+  }
   hostOnline = false;
-  hostPeer = new Peer(PREFIX + H.code, { debug: 1 });
-  hostPeer.on("open", () => { hostOnline = true; hostRetry = 0; hostBroadcast(); });
-  hostPeer.on("connection", c => {
+  const peer = hostPeer = new Peer(PREFIX + H.code, PEER_OPTS);
+  peer.on("open", () => { if (hostPeer !== peer) return; hostOnline = true; hostRetry = 0; hostBroadcast(); });
+  peer.on("connection", c => {
+    c.lastSeen = now();
     c.on("data", m => onHostMsg(c, m));
     c.on("close", () => dropConn(c));
     c.on("error", () => dropConn(c));
   });
-  hostPeer.on("disconnected", () => { hostOnline = false; renderHostScreen(); setTimeout(() => { try { if (hostPeer && !hostPeer.destroyed) hostPeer.reconnect(); } catch(e){} }, 1500); });
-  hostPeer.on("error", e => {
+  peer.on("disconnected", () => { if (hostPeer !== peer) return; hostOnline = false; hostBroadcast(); retryHost(1000); });
+  peer.on("error", e => {
+    if (hostPeer !== peer) return;
     if (e.type === "unavailable-id"){
+      // the code is still registered (often a previous tab that hasn't timed out yet)
       if (H.phase === "lobby" && H.players.length <= (hostKind==="play"?1:0)){ H.code = newCode(); PH.code = H.code; saveHost(); }
-      hostRetry++; setTimeout(connectHost, Math.min(2000 + hostRetry*1000, 6000));
-    } else if (["network","server-error","socket-error","socket-closed","disconnected"].includes(e.type)){
-      hostOnline = false; renderHostScreen(); setTimeout(connectHost, 3000);
+      try { peer.destroy(); } catch(_){}
+      hostRetry++; retryHost(Math.min(1000 + hostRetry*1000, 5000));
+    } else if (NET_ERRORS.includes(e.type)){
+      hostOnline = false; hostBroadcast(); retryHost(2000);
     }
   });
 }
 async function requestWake(){ try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch(e){} }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
-  if (H && hostKind){ requestWake(); if (!hostOnline) connectHost(); }
-  if (mode === "phone" && !phoneLocal && !phoneConnected && PH.code) phoneConnect();
+  if (H && hostKind){ requestWake(); if (!hostOnline && hostKind !== "local") connectHost(); }
+  if (mode === "phone" && !phoneLocal && PH.code && phoneWantConn){
+    // after the phone sleeps the connection can look open but be dead: check right away
+    if (!phoneConnected || now() - lastHostMsg > PING_MS * 1.5) forceReconnect();
+    else try { phoneConn.send({ t:"ping" }); } catch(e){ forceReconnect(); }
+  }
 });
 function dropConn(c){ if (c.pid && conns.get(c.pid) === c){ conns.delete(c.pid); hostBroadcast(); } }
 function renamePid(oldPid, newPid){
   const p = P(oldPid); if (p) p.pid = newPid;
   H.order = H.order.map(x => x === oldPid ? newPid : x);
-  for (const obj of [H.votes, H.bets, H.answers, H.pv, H.hot, H.gains || {}]) if (obj[oldPid] !== undefined){ obj[newPid] = obj[oldPid]; delete obj[oldPid]; }
-  for (const obj of [H.bets, H.pv, H.hot]) for (const k in obj) if (obj[k] === oldPid) obj[k] = newPid;
+  const mv = obj => { if (obj && obj[oldPid] !== undefined){ obj[newPid] = obj[oldPid]; delete obj[oldPid]; } };
+  [H.votes, H.bets, H.answers, H.pg, H.pglock, H.gains].forEach(mv);
+  for (const k in H.bets) if (H.bets[k] === oldPid) H.bets[k] = newPid;
+  for (const k in H.pg) mv(H.pg[k]);                       // guesses are keyed by the answer's author too
+  if (H.rres){ mv(H.rres.gains); for (const r of H.rres.per){ if (r.a === oldPid) r.a = newPid; mv(r.guesses); mv(r.dist); mv(r.gains); } }
   H.aorder = H.aorder.map(x => x === oldPid ? newPid : x);
 }
 
 /* ---------- the game ---------- */
 function startGame(){
   H.order = shuffle(H.players.map(p => p.pid));
-  H.turn = 0; H.total = H.order.length * H.settings.rounds;
+  // Classic: everyone gives a clue N times. Plot It: everyone plays every round, so it's a set number of categories.
+  H.turn = 0; H.total = H.settings.game === "plot" && hostKind !== "local" ? H.settings.plotRounds : H.order.length * H.settings.rounds;
   H.players.forEach(p => p.score = 0);
   H.history = []; H.awards = null;
+  stat(`start-${H.settings.game}-${H.players.length}p`);
   startTurn();
 }
 function startTurn(){
   H.lastGains = H.gains || null;   // shown next to the standings while the next turn gets going
+  localShownTurn = -1; localClue = ""; localActive = null; localIdeas = null; localIdeaPicked = null;
   newCategory(); H.target = null; randomTarget();
   Object.assign(H, { clue:"", votes:{}, bets:{}, gains:null, bonus:0, closest:[], betWinners:[], readUntil:null, deadline:null,
-    answers:{}, aorder:[], pv:{}, hot:{}, tally:null, phase:"pick" });
+    answers:{}, aorder:[], pg:{}, pglock:{}, rstep:0, stepAt:0, rres:null, phase:"pick" });
   hostBroadcast();
 }
 function lockCategory(){
@@ -259,7 +418,26 @@ function lockCategory(){
   if (H.settings.read === 0 && H.settings.game === "plot") return startPlotting();
   sfx.go(); hostBroadcast();
 }
-function startPlotting(){ H.phase = "plot"; H.deadline = now() + H.settings.plotLimit*1000; sfx.go(); hostBroadcast(); }
+// Plot It, step 1: everyone names something for their own secret square (or names something and picks a square)
+function spreadSquares(n, taken=[]){
+  // random squares that aren't on top of each other, so answers don't crowd one spot
+  for (const minD of [3,2,1]) for (let tries=0; tries<200; tries++){
+    const out = [];
+    for (let i=0; i<n; i++){
+      let sq = null;
+      for (let k=0; k<60; k++){ const c = [rnd(10)+1, rnd(10)+1]; if (out.concat(taken).every(o => cheb(o,c) >= minD)){ sq = c; break; } }
+      if (!sq) break; out.push(sq);
+    }
+    if (out.length === n) return out;
+  }
+  return Array.from({length:n}, () => [rnd(10)+1, rnd(10)+1]);
+}
+const fixedSquares = () => H.settings.squares !== "free";
+function startPlotting(){
+  H.phase = "plot"; H.deadline = now() + H.settings.plotLimit*1000; H.answers = {};
+  if (fixedSquares()){ const sq = spreadSquares(H.players.length); H.players.forEach((p,i) => H.answers[p.pid] = { text:"", x:sq[i][0], y:sq[i][1], locked:false, fixed:true }); }
+  sfx.go(); hostBroadcast();
+}
 function readDone(){ return !H.readUntil || now() >= H.readUntil; }
 
 function doReveal(){
@@ -273,7 +451,7 @@ function doReveal(){
     gains[pid] = pts; p.score += pts;
     if (d <= 1){ within++; giverPts += d === 0 ? R.giverExact : R.giverPer; }
   }
-  const need = Math.min(guesserPids().length, 9);
+  const need = Math.min(activeGuessers().length, 9);
   H.bonus = within >= need && need > 0 ? R.giverBonus : 0;
   gains[g] = giverPts + H.bonus; const gp = P(g); if (gp) gp.score += gains[g];
   // side bets: who will be closest?
@@ -284,61 +462,84 @@ function doReveal(){
   H.gains = gains; H.phase = "reveal"; H.deadline = null;
   H.history.push({ type:"classic", turn:H.turn, leader:g, clue:H.clue, cat:catView(), target:H.target.slice(),
     votes:Object.fromEntries(Object.entries(H.votes).map(([k,v])=>[k,[v.x,v.y]])), dist, gains:{...gains}, bonus:H.bonus, betWinners:H.betWinners.slice(), ratings:{} });
-  hostDrop = true; hostBroadcast(); sfx.drop();
+  hostDrop = true; hostBroadcast(); sfx.drop(H.target);
 }
 
-function startPlotVote(){
+// Plot It, step 2: all the answers go to every phone (authors hidden); you place each one where you think it belongs
+function startPlace(){
   if (H.phase !== "plot") return;
-  // keep only answers that have both a name and a square
-  for (const pid in H.answers){ const a = H.answers[pid]; if (!a.text || !a.x) delete H.answers[pid]; }
+  for (const pid in H.answers){ const a = H.answers[pid]; if (!a.text || !a.x || !P(pid)) delete H.answers[pid]; }   // need a name and a square
   H.aorder = shuffle(Object.keys(H.answers));
-  if (H.aorder.length < 2){ H.phase = "presult"; H.tally = { votes:{}, hot:{}, top:[], hotTop:[], nailed:[] }; H.gains = {}; H.deadline = null; hostBroadcast(); return; }
-  H.phase = "pvote"; H.deadline = now() + RULES.pvoteSeconds*1000; H.pv = {}; H.hot = {};
-  revealStep = 0; clearInterval(revealT);
-  revealT = setInterval(() => { revealStep++; sfx.pop(); renderHostScreen(); if (revealStep >= H.aorder.length) clearInterval(revealT); }, 650);
-  hostBroadcast();
+  H.pg = {}; H.pglock = {}; H.deadline = null;
+  if (H.aorder.length < 2){ H.rres = { per:[], gains:{} }; return finishPlotRound(); }
+  H.phase = "place"; H.deadline = now() + H.settings.placeLimit*1000;
+  sfx.go(); hostBroadcast();
 }
-function plotVoters(){ return H.players.map(p=>p.pid).filter(pid => H.aorder.some(a => a !== pid)); }
-function finishPlotVote(){
-  if (H.phase !== "pvote") return;
-  const R = RULES.plot, votes = {}, hot = {}, gains = {};
-  for (const [v, a] of Object.entries(H.pv)) if (H.answers[a]) votes[a] = (votes[a]||0) + 1;
-  for (const [v, a] of Object.entries(H.hot)) if (H.answers[a]) hot[a] = (hot[a]||0) + 1;
-  const max = Math.max(0, ...Object.values(votes)), top = max ? Object.keys(votes).filter(a => votes[a] === max) : [];
-  const hmax = Math.max(0, ...Object.values(hot)), hotTop = hmax ? Object.keys(hot).filter(a => hot[a] === hmax) : [];
-  const nailed = [];
+const answerSq = a => [H.answers[a].x, H.answers[a].y];
+// players with something to place: anyone connected (or who already placed) who isn't the only author
+const placers = () => H.players.map(p=>p.pid).filter(q => (isOnline(q) || H.pg[q]) && H.aorder.some(a => a !== q));
+const placedAll = q => H.aorder.every(a => a === q || (H.pg[q] && H.pg[q][a]));
+// Plot It, step 3: score everything, then reveal the answers one at a time
+function finishPlace(){
+  if (H.phase !== "place") return;
+  const R = RULES.plot, gains = {}, per = [];
   for (const a of H.aorder){
-    const n = votes[a] || 0; let pts = n * R.perVote;
-    const possible = Object.keys(H.pv).filter(v => v !== a).length;
-    if (n >= 2 && n === possible){ pts += R.nailed; nailed.push(a); }
-    gains[a] = (gains[a]||0) + pts;
+    const T = answerSq(a), guesses = {}, dist = {}, g = {}; let within = 0, authPts = 0;
+    for (const [q, map] of Object.entries(H.pg)){
+      if (q === a || !map[a] || !P(q)) continue;
+      const d = cheb(map[a], T), pts = d===0 ? R.exact : d===1 ? R.one : d===2 ? R.two : 0;
+      guesses[q] = map[a]; dist[q] = d; g[q] = pts; gains[q] = (gains[q]||0) + pts;
+      if (d <= 1){ within++; authPts += d === 0 ? R.authExact : R.authPer; }
+    }
+    const n = Object.keys(guesses).length, bonus = n >= 2 && within === n ? R.authBonus : 0;
+    g[a] = authPts + bonus; gains[a] = (gains[a]||0) + g[a];
+    per.push({ a, guesses, dist, gains:g, bonus });
   }
-  for (const [v, a] of Object.entries(H.pv)) if (top.includes(a)) gains[v] = (gains[v]||0) + R.pickedWinner;
+  H.rres = { per, gains }; H.gains = null; H.deadline = null;
+  H.phase = "preveal"; H.rstep = 0; H.stepAt = now();
+  hostDrop = true; hostBroadcast(); sfx.drop(answerSq(H.aorder[0]), RULES.plotPre);
+}
+function nextRevealStep(){
+  if (H.phase !== "preveal") return;
+  if (H.rstep >= H.aorder.length - 1) return finishPlotRound();
+  H.rstep++; H.stepAt = now();
+  hostDrop = true; hostBroadcast(); sfx.drop(answerSq(H.aorder[H.rstep]), RULES.plotPre);
+}
+// Plot It, step 4: the finished map, and the round's points go on the scoreboard
+function finishPlotRound(){
+  const gains = H.rres.gains;
   for (const [pid, pts] of Object.entries(gains)){ const p = P(pid); if (p) p.score += pts; }
-  H.tally = { votes, hot, top, hotTop, nailed };
-  H.gains = gains; H.phase = "presult"; H.deadline = null; clearInterval(revealT); revealStep = 99;
+  H.gains = gains; H.phase = "presult"; H.deadline = null;
   H.history.push({ type:"plot", turn:H.turn, leader:leaderPid(), cat:catView(),
-    answers:Object.fromEntries(H.aorder.map(a => [a, { ...H.answers[a] }])), votes, hot, top, hotTop, nailed, gains:{...gains} });
+    answers:Object.fromEntries(H.aorder.map(a => [a, { ...H.answers[a] }])), per:H.rres.per, gains:{...gains} });
   hostBroadcast(); sfx.win();
 }
 function nextTurn(){
-  if (H.turn >= H.total - 1){ H.phase = "end"; H.awards = computeAwards(); hostBroadcast(); sfx.win(); if (hostKind === "screen") confetti(H.players.map(p=>p.color)); return; }
+  if (H.turn >= H.total - 1){ H.phase = "end"; H.awards = computeAwards(); stat("finish-" + H.settings.game); hostBroadcast(); sfx.win(); if (hostKind === "screen" || hostKind === "local") confetti(H.players.map(p=>p.color)); return; }
   H.turn++; startTurn();
 }
 function skipTurn(){ H.history.push({ type:"skip", turn:H.turn }); nextTurn(); }
 
+let onlineSig = "", onlineCheckAt = 0;
 function hostTick(){
   if (!H) return;
   const t = now();
+  // a phone that stops pinging is shown as offline, and the round stops waiting for it
+  if (t - onlineCheckAt > 1000){
+    onlineCheckAt = t;
+    const sig = H.players.map(p => isOnline(p.pid) ? 1 : 0).join("");
+    if (sig !== onlineSig){ onlineSig = sig; if (!["lobby","end"].includes(H.phase)) checkAutoEnd(); hostBroadcast(); return; }
+  }
   if (H.phase === "read"){
     if (H.settings.game === "plot" && t >= H.readUntil) return startPlotting();
     if (!lastReadOpen && t >= H.readUntil){ lastReadOpen = true; hostBroadcast(); }
   }
   if (H.deadline && t >= H.deadline){
     if (H.phase === "guess") return doReveal();
-    if (H.phase === "plot") return startPlotVote();
-    if (H.phase === "pvote") return finishPlotVote();
+    if (H.phase === "plot") return startPlace();
+    if (H.phase === "place") return finishPlace();
   }
+  if (H.phase === "preveal" && t - H.stepAt >= RULES.plotStep) return nextRevealStep();
   const el = $("#htimer");
   if (el){ const end = H.phase === "read" ? H.readUntil : H.deadline; el.textContent = end ? secs(end - t) + "s" : ""; el.classList.toggle("low", end && end - t < 6000); }
 }
@@ -346,16 +547,19 @@ function hostTick(){
 function checkAutoEnd(){
   const turn = H.turn, phase = H.phase;
   const later = fn => setTimeout(() => { if (H.turn === turn && H.phase === phase) fn(); }, 900);
-  if (phase === "guess"){ const gs = guesserPids(); if (gs.length && gs.every(q => H.votes[q] && H.votes[q].locked)) later(doReveal); }
-  if (phase === "plot"){ if (H.players.every(p => H.answers[p.pid] && H.answers[p.pid].locked)) later(startPlotVote); }
-  if (phase === "pvote"){ const vs = plotVoters(); if (vs.length && vs.every(v => H.pv[v])) later(finishPlotVote); }
+  if (phase === "guess"){ const gs = activeGuessers(); if (gs.length && gs.every(q => H.votes[q] && H.votes[q].locked)) later(doReveal); }
+  if (phase === "plot"){ const ps = activePlotters(); if (ps.length && ps.every(q => H.answers[q] && H.answers[q].locked)) later(startPlace); }
+  if (phase === "place"){ const ps = placers(); if (ps.length && ps.every(q => H.pglock[q])) later(finishPlace); }
 }
-const allVotesPlaced = () => { const gs = guesserPids(); return gs.length > 0 && gs.every(q => H.votes[q]); };
-const allAnswersPlaced = () => H.players.every(p => H.answers[p.pid] && H.answers[p.pid].text && H.answers[p.pid].x);
+const allVotesPlaced = () => { const gs = activeGuessers(); return gs.length > 0 && gs.every(q => H.votes[q]); };
+const allAnswersPlaced = () => { const ps = activePlotters(); return ps.length > 0 && ps.every(q => H.answers[q] && H.answers[q].text && H.answers[q].x); };
+const allGuessesPlaced = () => { const ps = placers(); return ps.length > 0 && ps.every(placedAll); };
 
 /* ---------- messages from phones ---------- */
 function onHostMsg(c, m){
   if (!m || typeof m !== "object" || !H) return;
+  c.lastSeen = now();
+  if (m.t === "ping"){ try { c.send({ t:"pong" }); } catch(e){} return; }
   if (m.t === "join") return handleJoin(c, m);
   const pid = c.pid, p = P(pid); if (!p) return;
   const isLeader = pid === leaderPid(), isHost = c.local === true, S = H.settings;
@@ -377,6 +581,11 @@ function onHostMsg(c, m){
       else if (a === "lockcat") return lockCategory();
       break;
     }
+    case "ideasq": {   // with Suggestions on, the clue giver can put their square where their chosen idea belongs
+      const x = +m.x, y = +m.y;
+      if (isLeader && S.ideas && S.game === "classic" && ["pick","read"].includes(H.phase) && x>=1 && x<=10 && y>=1 && y<=10) H.target = [x, y];
+      break;
+    }
     case "clue":
       if (!isLeader || H.phase !== "read" || S.game !== "classic" || !readDone()) return;
       H.clue = String(m.clue || "").trim().slice(0,60); H.phase = "guess"; H.votes = {}; H.bets = {};
@@ -388,7 +597,8 @@ function onHostMsg(c, m){
       const cur = H.votes[pid]; if (cur && cur.locked) return;
       if (S.vote === "claim" && Object.entries(H.votes).some(([q,v]) => q!==pid && v.x===x && v.y===y))
         return c.send({ t:"error", msg:"Someone already has that square." });
-      H.votes[pid] = { x, y, locked:false }; hostPop = [x,y]; sfx.plink();
+      H.votes[pid] = { x, y, locked:false }; sfx.plink();
+      hostPop = hostKind === "local" && S.vote === "secret" ? null : [x,y];   // one shared screen: don't flash secret guesses
       break;
     }
     case "lock": if (H.phase === "guess" && H.votes[pid]) H.votes[pid].locked = true; break;
@@ -401,21 +611,33 @@ function onHostMsg(c, m){
     }
     case "drop":
       if (H.phase === "guess" && (isHost || (isLeader && allVotesPlaced()))) return doReveal();
-      if (H.phase === "plot" && (isHost || (isLeader && allAnswersPlaced()))) return startPlotVote();
-      if (H.phase === "pvote" && (isHost || isLeader)) return finishPlotVote();
+      if (H.phase === "plot" && (isHost || (isLeader && allAnswersPlaced()))) return startPlace();
+      if (H.phase === "place" && (isHost || (isLeader && allGuessesPlaced()))) return finishPlace();
+      if (H.phase === "preveal" && (isHost || isLeader)) return nextRevealStep();
       return;
     case "answer": {
       if (H.phase !== "plot") return;
-      const a = H.answers[pid] || { text:"", x:0, y:0, locked:false }; if (a.locked) return;
+      let a = H.answers[pid];
+      if (!a){   // e.g. joined after the round started
+        a = { text:"", x:0, y:0, locked:false, fixed:fixedSquares() };
+        if (a.fixed){ const sq = spreadSquares(1, Object.values(H.answers).map(o => [o.x,o.y]))[0]; a.x = sq[0]; a.y = sq[1]; }
+      }
+      if (a.locked) return;
       if (typeof m.text === "string") a.text = m.text.trim().slice(0,40);
-      if (m.x>=1 && m.x<=10 && m.y>=1 && m.y<=10){ a.x = +m.x; a.y = +m.y; }
+      if (!a.fixed && m.x>=1 && m.x<=10 && m.y>=1 && m.y<=10){ a.x = +m.x; a.y = +m.y; }
       H.answers[pid] = a;
       break;
     }
     case "plock": { const a = H.answers[pid]; if (H.phase === "plot" && a && a.text && a.x) a.locked = true; break; }
     case "punlock": { const a = H.answers[pid]; if (H.phase === "plot" && a) a.locked = false; break; }
-    case "pvote": if (H.phase === "pvote" && H.answers[m.on] && m.on !== pid) H.pv[pid] = m.on; break;
-    case "phot": if (H.phase === "pvote" && (m.on === null || (H.answers[m.on] && m.on !== pid))) { if (m.on === null) delete H.hot[pid]; else H.hot[pid] = m.on; } break;
+    case "guess": {   // place someone else's answer
+      if (H.phase !== "place" || H.pglock[pid] || m.on === pid || !H.aorder.includes(m.on)) return;
+      const x = +m.x, y = +m.y; if (!(x>=1&&x<=10&&y>=1&&y<=10)) return;
+      (H.pg[pid] = H.pg[pid] || {})[m.on] = [x, y]; sfx.plink();
+      break;
+    }
+    case "glock": if (H.phase === "place" && H.pg[pid]) H.pglock[pid] = true; break;
+    case "gunlock": if (H.phase === "place") delete H.pglock[pid]; break;
     case "next":
       if ((H.phase === "reveal" || H.phase === "presult") && (pid === nextLeaderPid() || isLeader || isHost)) return nextTurn();
       return;
@@ -432,8 +654,11 @@ function handleJoin(c, m){
   let p = P(m.pid);
   if (!p){
     const twin = H.players.find(q => q.name.toLowerCase() === name.toLowerCase());
-    if (twin && isOnline(twin.pid)) return c.send({ t:"error", msg:`Someone named ${name} is already in this game. Pick another name.` });
-    if (twin){ renamePid(twin.pid, m.pid); p = twin; }
+    // same name: give the seat back if it's the same device, or the old connection has gone quiet
+    if (twin && isOnline(twin.pid) && twin.pid !== H.hostPid && !(m.dev && twin.dev === m.dev))
+      return c.send({ t:"error", msg:`Someone named ${name} is already in this game. Pick another name.` });
+    if (twin && twin.pid !== H.hostPid){ renamePid(twin.pid, m.pid); p = twin; }
+    else if (twin) return c.send({ t:"error", msg:`${name} is the host’s name. Pick another name.` });
   }
   if (!p){
     if (H.players.length >= 12) return c.send({ t:"error", msg:"This game is full (12 players)." });
@@ -441,15 +666,17 @@ function handleJoin(c, m){
     const av = AVATARS[m.av] && !H.players.some(q=>q.av===m.av) ? m.av : freeAv();
     p = { pid:m.pid, name, color, av, score:0 };
     H.players.push(p);
-    if (H.phase !== "lobby") H.order.push(p.pid);
+    // Late joiners play every turn but don't get a clue-giver turn: adding them to the rotation
+    // mid-game would shift who's up next and give some players two turns and others none.
     sfx.join();
   }
+  if (m.dev) p.dev = String(m.dev).slice(0,20);
   const old = conns.get(p.pid); if (old && old !== c) try { old.close(); } catch(e){}
   c.pid = p.pid; conns.set(p.pid, c);
   hostBroadcast();
 }
 function hostAction(a, m){
-  if (a === "start" && H.phase === "lobby" && H.players.length >= 3) return startGame();
+  if (a === "start" && H.phase === "lobby" && H.players.length >= (hostKind === "local" ? 2 : 3)) return startGame();
   if (a === "set" && H.phase === "lobby"){ applySetting(m.k, m.v); return hostBroadcast(); }
   if (a === "custom-add" && H.phase === "lobby"){ addCustom(m.topic); return hostBroadcast(); }
   if (a === "custom-del" && H.phase === "lobby"){
@@ -458,7 +685,7 @@ function hostAction(a, m){
     return hostBroadcast();
   }
   if (a === "kick" && H.phase === "lobby") return kickPlayer(m.pid);
-  if (a === "drop"){ if (H.phase === "guess") return doReveal(); if (H.phase === "plot") return startPlotVote(); if (H.phase === "pvote") return finishPlotVote(); }
+  if (a === "drop"){ if (H.phase === "guess") return doReveal(); if (H.phase === "plot") return startPlace(); if (H.phase === "place") return finishPlace(); if (H.phase === "preveal") return nextRevealStep(); }
   if (a === "skip" && !["lobby","end"].includes(H.phase)) return skipTurn();
   if (a === "next" && ["reveal","presult"].includes(H.phase)) return nextTurn();
   if (a === "lobby"){ H.phase = "lobby"; H.players.forEach(p=>p.score=0); return hostBroadcast(); }
@@ -473,7 +700,11 @@ function applySetting(k, v){
   if (k === "limit" && [0,20,30,45,60].includes(+v)) S.limit = +v;
   if (k === "read" && [0,5,10,15].includes(+v)) S.read = +v;
   if (k === "plotLimit" && [45,60,90,120].includes(+v)) S.plotLimit = +v;
+  if (k === "placeLimit" && [60,90,120,180].includes(+v)) S.placeLimit = +v;
+  if (k === "plotRounds" && [3,4,5,6,8].includes(+v)) S.plotRounds = +v;
+  if (k === "squares" && ["random","free"].includes(v)) S.squares = v;
   if (k === "pick") S.pick = !!v;
+  if (k === "ideas") S.ideas = v === true || v === "true";
   if (k === "pack"){
     const all = PACKS.map(p=>p.id).concat(H.custom.length ? ["custom"] : []);
     const cur = new Set(S.packs || all);
@@ -497,7 +728,7 @@ function kickPlayer(pid){
   H.players = H.players.filter(p => p.pid !== pid); hostBroadcast();
 }
 function closeRoom(){
-  try { hostPeer.destroy(); } catch(e){} clearInterval(hostTickT);
+  clearTimeout(hostRetryT); try { hostPeer.destroy(); } catch(e){} hostPeer = null; clearInterval(hostTickT);
   store.del("cgo.host"); store.del("cgo.hostKind"); H = null; hostKind = null; conns.clear();
   phoneLocal = false; V = null; phoneKey = ""; renderLanding();
 }
@@ -523,13 +754,23 @@ function viewFor(pid){
     if (ph === "pick" && last && last.type === "classic" && last.leader !== pid && !isLeader)
       v.rate = { clue:last.clue, giver:last.leader, mine:last.ratings[pid] || 0 };
   } else {
-    if (ph === "plot"){ const a = H.answers[pid]; v.myAnswer = a || null; v.answerCount = Object.values(H.answers).filter(a=>a.locked).length; v.allPlaced = allAnswersPlaced(); }
-    if (ph === "pvote" || ph === "presult"){
-      v.answers = H.aorder.map((a, i) => ({ id:a, n:i+1, text:H.answers[a].text, x:H.answers[a].x, y:H.answers[a].y, mine:a===pid,
-        author: ph === "presult" ? a : null }));
-      v.myVote = H.pv[pid] || null; v.myHot = H.hot[pid] || null;
-      v.voteCount = Object.keys(H.pv).length; v.voterCount = plotVoters().length;
-      if (ph === "presult") v.tally = H.tally;
+    v.squares = S.squares;
+    if (ph === "plot"){ const a = H.answers[pid]; v.myAnswer = a || null; v.answerCount = Object.values(H.answers).filter(a=>a.locked).length; v.plotterCount = activePlotters().length; v.allPlaced = allAnswersPlaced(); }
+    if (["place","preveal","presult"].includes(ph)){
+      // authors and squares stay hidden until each answer is revealed
+      v.answers = H.aorder.map((a, i) => ({ id:a, n:i+1, text:H.answers[a].text, mine:a===pid }));
+      const mine = H.answers[pid]; v.myAnswer = mine && H.aorder.includes(pid) ? { text:mine.text, x:mine.x, y:mine.y } : null;
+    }
+    if (ph === "place"){
+      v.myGuesses = H.pg[pid] || {}; v.myLocked = !!H.pglock[pid];
+      v.lockCount = Object.keys(H.pglock).length; v.placerCount = placers().length; v.allGuessed = allGuessesPlaced();
+    }
+    if ((ph === "preveal" || ph === "presult") && H.rres){
+      const upto = ph === "presult" ? H.rres.per.length : H.rstep + 1;
+      v.rstep = ph === "presult" ? H.rres.per.length : H.rstep;
+      v.stepLeft = ph === "preveal" ? Math.max(0, RULES.plotStep - (now() - H.stepAt)) : null;
+      v.revealed = H.rres.per.slice(0, upto).map(r => ({ id:r.a, x:H.answers[r.a].x, y:H.answers[r.a].y, guesses:r.guesses, dist:r.dist, gains:r.gains, bonus:r.bonus }));
+      if (ph === "presult") v.roundGains = H.rres.gains;
     }
   }
   if (ph === "pick" && isLeader) v.topics = allTopics().map(t => t.name);
@@ -539,7 +780,7 @@ function viewFor(pid){
 }
 function hostBroadcast(){
   if (!H) return;
-  for (const [pid, c] of conns){ if (c.open) try { c.send(viewFor(pid)); } catch(e){} }
+  if (hostKind !== "local") for (const [pid, c] of conns){ if (c.open) try { c.send(viewFor(pid)); } catch(e){} }
   saveHost(); renderHostScreen();
 }
 
@@ -572,19 +813,28 @@ function computeAwards(){
     [b, bv] = bestBy(bets); add("Oracle", b, `${bv} winning side bet${bv>1?"s":""}`);
   }
   if (plot.length){
-    const votes = {}, hot = {}, nailed = {};
-    for (const h of plot){ for (const [a,n] of Object.entries(h.votes)) votes[a] = (votes[a]||0) + n; for (const [a,n] of Object.entries(h.hot)) hot[a] = (hot[a]||0) + n; for (const a of h.nailed) nailed[a] = (nailed[a]||0) + 1; }
-    let [b, bv] = bestBy(votes); add("Crowd Favorite", b, `${bv} vote${bv>1?"s":""} for best placement`);
-    [b, bv] = bestBy(nailed); add("Nailed It", b, `${bv} unanimous win${bv>1?"s":""}`);
-    [b, bv] = bestBy(hot); add("Hot Take", b, `${bv} “most misplaced” vote${bv>1?"s":""}`);
+    const exact = {}, auth = {}, clear = {};
+    let best = null, lost = null;
+    for (const h of plot) for (const r of h.per || []){
+      for (const [q,d] of Object.entries(r.dist)) if (d === 0) exact[q] = (exact[q]||0) + 1;
+      auth[r.a] = (auth[r.a]||0) + (r.gains[r.a]||0);
+      const ds = Object.values(r.dist); if (!ds.length) continue;
+      const avg = ds.reduce((a,c)=>a+c,0) / ds.length, text = (h.answers[r.a]||{}).text || "";
+      if (!best || avg < best.avg) best = { a:r.a, avg, text };
+      if (!lost || avg > lost.avg) lost = { a:r.a, avg, text };
+    }
+    let [b, bv] = bestBy(exact); add("Sharpest Eye", b, `${bv} answer${bv>1?"s":""} placed on the exact square`);
+    [b, bv] = bestBy(auth); add("Best Plotter", b, `${bv} points from people finding their answers`);
+    if (best && best.avg <= 1) add("Crystal Clear", best.a, `“${best.text}” · everyone landed within ${best.avg.toFixed(1)} squares`);
+    if (lost && lost.avg >= 4 && (!best || lost.a !== best.a || lost.text !== best.text)) add("Lost in Space", lost.a, `“${lost.text}” · guesses averaged ${lost.avg.toFixed(1)} squares away`);
   }
   return out;
 }
 
 /* ---------- big-screen rendering ---------- */
 function renderHostScreen(){
-  if (hostKind !== "screen" || !H) return;
-  if (H.phase === "lobby") return renderLobbyScreen();
+  if ((hostKind !== "screen" && hostKind !== "local") || !H) return;
+  if (H.phase === "lobby") return hostKind === "local" ? renderLocalLobby() : renderLobbyScreen();
   if (H.phase === "end") return renderEndScreen();
   renderGameScreen();
 }
@@ -593,7 +843,7 @@ function statusDot(){ return `<span class="status ${hostOnline?"on":""}"><i></i>
 function settingsHTML(){
   const S = H.settings, sel = (k, opts) => `<select data-set="${k}">${opts.map(([v,l])=>`<option value="${v}" ${String(S[k])===String(v)?"selected":""}>${l}</option>`).join("")}</select>`;
   const seg = (k, opts) => `<div class="seg">${opts.map(([v,l])=>`<button data-set="${k}" data-v="${v}" class="${S[k]===v?"on":""}">${l}</button>`).join("")}</div>`;
-  const plot = S.game === "plot";
+  const plot = S.game === "plot", local = hostKind === "local";
   const packs = PACKS.concat(H.custom.length ? [{ id:"custom", name:"Custom" }] : []), on = S.packs || packs.map(p=>p.id);
   const count = id => id === "custom" ? H.custom.length : TOPICS.filter(t => t.pack === id).length;
   const total = packs.filter(p => on.includes(p.id)).reduce((a,p) => a + count(p.id), 0);
@@ -601,11 +851,15 @@ function settingsHTML(){
     <div class="toggle" style="display:block"><div><b>Topic packs</b><small>${total} topics switched on. Tap a pack to turn it on or off.</small></div>
       <div class="packs">${packs.map(p=>`<button data-set="pack" data-v="${p.id}" class="${on.includes(p.id)?"on":""}">${esc(p.name)} <span>${count(p.id)}</span></button>`).join("")}
         ${on.length < packs.length ? `<button data-set="packs-all" data-v="1" class="all">All packs</button>` : ""}</div></div>
-    <div class="toggle"><div><b>Game type</b><small>${plot ? "Plot It: everyone names something for the category and places it, then votes for the best placement." : "Classic: one clue giver, everyone else finds the secret square."}</small></div>${seg("game", [["classic","Classic"],["plot","Plot It"]])}</div>
-    <div class="toggle"><div><b>Turns per player</b><small>${plot ? "Each player picks the category this many times." : "Each player gives a clue this many times."}</small></div>${sel("rounds", [[1,"1"],[2,"2"],[3,"3"]])}</div>
-    ${plot ? "" : `<div class="toggle"><div><b>Voting style</b><small>${VOTE_INFO[S.vote][1]}</small></div>${seg("vote", Object.entries(VOTE_INFO).map(([k,v])=>[k,v[0]]))}</div>`}
-    <div class="toggle"><div><b>Reading time</b><small>Pause to read the category before ${plot ? "plotting" : "the clue"}.</small></div>${sel("read", [[0,"None"],[5,"5s"],[10,"10s"],[15,"15s"]])}</div>
-    ${plot ? `<div class="toggle"><div><b>Time to plot</b><small>How long everyone has to name and place an answer.</small></div>${sel("plotLimit", [[45,"45s"],[60,"60s"],[90,"90s"],[120,"2 min"]])}</div>`
+    ${local ? "" : `<div class="toggle"><div><b>Game type</b><small>${plot ? "Plot It: everyone gets a secret square and names something that belongs there. Then everyone places everyone else’s answers." : "Classic: one clue giver, everyone else finds the secret square."}</small></div>${seg("game", [["classic","Classic"],["plot","Plot It"]])}</div>`}
+    ${plot ? `<div class="toggle"><div><b>Rounds</b><small>Everyone plays every round, with a new category each time.</small></div>${sel("plotRounds", [[3,"3"],[4,"4"],[5,"5"],[6,"6"],[8,"8"]])}</div>
+             <div class="toggle"><div><b>Secret squares</b><small>${S.squares === "free" ? "Each player picks their own square for their answer." : "Each player is given a random square. Corners make it tricky."}</small></div>${seg("squares", [["random","Random"],["free","Pick your own"]])}</div>`
+           : `<div class="toggle"><div><b>Turns per player</b><small>Each player gives a clue this many times.</small></div>${sel("rounds", [[1,"1"],[2,"2"],[3,"3"]])}</div>`}
+    ${plot ? "" : `<div class="toggle"><div><b>Voting style</b><small>${local ? {open:"Share squares and see everyone’s guesses.", claim:"One player per square.", secret:"Guesses stay hidden until the reveal. Squares can be shared."}[S.vote] : VOTE_INFO[S.vote][1]}</small></div>${seg("vote", Object.entries(VOTE_INFO).map(([k,v])=>[k,v[0]]))}</div>`}
+    <div class="toggle"><div><b>Suggestions</b><small>${plot ? "Players can tap “Need an idea?” while writing to see ideas for the category." : "The clue giver can tap “Need an idea?” to see ideas, pick one, and put their square where it belongs."}</small></div><label class="sw"><input type="checkbox" data-set="ideas" ${S.ideas?"checked":""}><span></span></label></div>
+    ${local ? "" : `<div class="toggle"><div><b>Reading time</b><small>Pause to read the category before ${plot ? "plotting" : "the clue"}.</small></div>${sel("read", [[0,"None"],[5,"5s"],[10,"10s"],[15,"15s"]])}</div>`}
+    ${plot ? `<div class="toggle"><div><b>Time to write</b><small>How long everyone has to name something for their square.</small></div>${sel("plotLimit", [[45,"45s"],[60,"60s"],[90,"90s"],[120,"2 min"]])}</div>
+              <div class="toggle"><div><b>Time to place</b><small>How long everyone has to place the other answers.</small></div>${sel("placeLimit", [[60,"60s"],[90,"90s"],[120,"2 min"],[180,"3 min"]])}</div>`
            : `<div class="toggle"><div><b>Vote timer</b><small>Drop the star automatically when time runs out.</small></div>${sel("limit", [[0,"Off"],[20,"20s"],[30,"30s"],[45,"45s"],[60,"60s"]])}</div>
               <div class="toggle"><div><b>Clue giver picks the square</b><small>Off: random square, which they can re-roll.</small></div><label class="sw"><input type="checkbox" data-set="pick" ${S.pick?"checked":""}><span></span></label></div>`}`;
 }
@@ -634,8 +888,8 @@ function clearCustomForm(){ ["#ct-name","#ct-lo0","#ct-hi0","#ct-lo1","#ct-hi1",
 
 // settings and custom-topic controls work the same on the big screen and on a host-and-play phone
 function hostControl(a, extra={}){
-  if (hostKind === "screen") hostAction(a, extra);
-  else psend({ t:"host", a, ...extra });
+  if (hostKind === "play") psend({ t:"host", a, ...extra });
+  else hostAction(a, extra);
 }
 document.addEventListener("click", e => {
   if (!hostKind) return;
@@ -658,7 +912,7 @@ document.addEventListener("change", e => {
 function renderLobbyScreen(){
   if (!$("#lobby-shell")){
     $("#app").innerHTML = `<section class="lobby" id="lobby-shell">
-      <div class="card joinbox" id="joinbox"></div>
+      <div class="card joinbox">${brand()}<div id="joinbox" style="display:contents"></div></div>
       <div class="stack" style="min-width:0">
         <div class="card"><div class="label" id="pcount"></div><div class="plist" id="lplayers"></div></div>
         <div class="card"><div class="label">Settings</div><div id="lsettings"></div></div>
@@ -677,7 +931,7 @@ function renderLobbyScreen(){
     $("#lcustom").innerHTML = customHTML();
   }
   const url = joinUrl(H.code), qr = qrSvg(url), can = H.players.length >= 3;
-  patch("#joinbox", `${brand()}<div class="how">Grab your phone and go to</div><div class="url">${esc(shortUrl())}</div>
+  patch("#joinbox", `<div class="how">Grab your phone and go to</div><div class="url">${esc(shortUrl())}</div>
     <div class="how">and enter the room code</div><div class="code">${H.code}</div>
     ${qr ? `<div class="qr">${qr}</div><div class="muted">or scan to join</div>` : ""}${statusDot()}`);
   patch("#pcount", `Players · ${H.players.length}/12`);
@@ -695,20 +949,40 @@ function renderLobbyScreen(){
 const ordinal = n => n + (n%100>=11&&n%100<=13 ? "th" : ["th","st","nd","rd"][n%10] || "th");
 // players tied on points share a place
 function rankOf(players, pid){ const me = players.find(p=>p.pid===pid); return me ? players.filter(p => p.score > me.score).length + 1 : 0; }
+// The standings as a climb: each player's track of 10 squares fills in their color, scaled to the leader.
+// Squares earned this round pop in, and anyone who moved up or down the order gets an arrow.
 function standingsHTML(players, gains, leader, you, label="Standings"){
   const order = players.slice().sort((a,b)=>b.score-a.score);
-  return `<div class="label">${label}</div>` + order.map((p,k)=>`<div class="sr ${p.online===false?"off":""} ${p.pid===you?"is-me":""}"><div class="rk">${rankOf(players,p.pid)}</div>${chipFor(p,"sm")}
-    <div class="nm">${esc(p.name)}${p.pid===you?"<small>you</small>":""}${p.pid===leader?`<small>${H && H.settings.game==="plot"?"picker":"clue giver"}</small>`:""}${p.online===false?"<small>offline</small>":""}</div>
-    <div class="gain">${gains && gains[p.pid] ? "+"+gains[p.pid] : ""}</div><div class="sc">${p.score}</div></div>`).join("");
+  const top = Math.max(1, order.length ? order[0].score : 1), CELLS = 10;
+  const before = players.map(p => ({ pid:p.pid, score:p.score - ((gains && gains[p.pid]) || 0) }));
+  // arrows only mean something once there was an order to move in (not when everyone started tied)
+  const anyGain = gains && Object.values(gains).some(v => v > 0) && new Set(before.map(b => b.score)).size > 1;
+  const role = ((H && H.settings) || (V && V.settings) || {}).game === "plot" ? "picker" : "clue giver";
+  return `<div class="label">${label}</div><div class="climb">` + order.map((p, k) => {
+    const g = (gains && gains[p.pid]) || 0, now_ = Math.round(p.score / top * CELLS), was = Math.min(now_, Math.round(Math.max(0, p.score - g) / top * CELLS));
+    const move = anyGain ? rankOf(before, p.pid) - rankOf(players, p.pid) : 0;
+    const cells = Array.from({length:CELLS}, (_, i) => i < was ? `<i style="background:${p.color}"></i>`
+      : i < now_ ? `<i class="new" style="background:${p.color};animation-delay:${.15 + k*.05 + (i-was)*.07}s"></i>` : `<i></i>`).join("");
+    return `<div class="cr ${p.online===false?"off":""} ${p.pid===you?"is-me":""}"><div class="rk">${rankOf(players,p.pid)}</div>${chipFor(p,"sm")}
+      <div class="cm"><div class="nm">${esc(p.name)}${move>0?`<span class="mv up">▲${move}</span>`:move<0?`<span class="mv dn">▼${-move}</span>`:""}${p.pid===you?"<small>you</small>":""}${p.pid===leader?`<small>${role}</small>`:""}${p.online===false?"<small>offline</small>":""}</div>
+        <div class="track">${cells}</div></div>
+      <div class="cs"><div class="sc">${p.score}</div>${g ? `<div class="gain">+${g}</div>` : ""}</div></div>`; }).join("") + `</div>`;
 }
 const hostPlayersView = () => H.players.map(p => ({ ...p, online:isOnline(p.pid) }));
 
 function renderGameScreen(){
   const S = H.settings, lead = leaderPid(), L = P(lead) || { name:"?", color:"#999", av:"fox" }, ph = H.phase, cat = catView();
-  const plot = S.game === "plot";
-  let head = "", side = "", grid;
+  const plot = S.game === "plot", local = hostKind === "local";
+  let head = "", side = "", grid, gopts, overlay = "", shuffling = false, clue = "", clueLabel = "";
   const timer = `<div class="timer" id="htimer"></div>`;
-  if (ph === "pick"){
+  const shown = local && ph === "pick" && localShownTurn === H.turn;
+  if (local && ph === "pick"){
+    head = shown ? "" : `<div class="waiting">Pass the device to ${chipFor(L,"sm")} ${esc(L.name)}</div>`;
+    side = localPickSide(L);
+    gopts = { cat, target:H.target, items:[], mode:"plain", edit:true, clickable:S.pick || !!localIdeaPicked };
+    if (!shown) overlay = passOverlay(L);
+  } else if (ph === "pick"){
+    shuffling = true;
     head = `<div class="waiting">${chipFor(L,"sm")} ${esc(L.name)} is choosing the category <span class="dots"><i></i><i></i><i></i></span></div>`;
     const last = H.history[H.history.length-1];
     side = `<div class="card"><div class="label">${plot?"Category picker":"Clue giver"}</div>
@@ -716,16 +990,20 @@ function renderGameScreen(){
       ${last && last.type==="classic" ? `<p class="muted" style="margin:0 0 12px">Meanwhile, rate the last clue on your phone.</p>` : ""}
       ${isOnline(lead) ? "" : `<p class="conn">${ic("wifi")} ${esc(L.name)} is offline</p>`}
       <button class="btn block" id="skip">Skip ${esc(L.name)}’s turn</button></div>`;
-    grid = gridHTML({ cat:{ x:["",""], y:["",""] }, items:[], mode:"plain" });
+    gopts = { cat:{ x:["",""], y:["",""] }, items:[], mode:"plain" };
   } else if (ph === "read"){
-    head = `<div class="waiting">Read the scales… ${plot ? "plotting starts in" : `${esc(L.name)} gives the clue in`} ${timer}</div>`;
+    head = `<div class="waiting">Read the scales… ${plot ? "writing starts in" : `${esc(L.name)} gives the clue in`} ${timer}</div>`;
     side = `<div class="card"><div class="label">Get ready</div>${axesHTML(cat)}</div>`;
-    grid = gridHTML({ cat, items:[], mode:"plain" });
+    gopts = { cat, items:[], mode:"plain" };
   } else if (ph === "guess" || ph === "reveal"){
     const showAll = ph === "reveal" || S.vote !== "secret";
-    const items = showAll ? Object.entries(H.votes).filter(([q])=>P(q)).map(([q,v]) => ({ x:v.x, y:v.y, color:P(q).color, html:personLabel(P(q)), tentative:!v.locked })) : [];
-    head = H.clue ? `<div class="clue"><small>Clue</small><div class="t">${esc(H.clue)}</div></div>` : `<div class="waiting">${esc(L.name)} is saying the clue out loud</div>`;
-    if (ph === "guess"){
+    const items = showAll ? Object.entries(H.votes).filter(([q])=>P(q)).map(([q,v]) => ({ x:v.x, y:v.y, color:P(q).color, html:personLabel(P(q)),
+      tentative: local ? false : !v.locked, mine: local && ph === "guess" && q === localActive })) : [];
+    if (H.clue){ clue = H.clue; clueLabel = `Clue from ${esc(L.name)}`; }
+    else head = `<div class="waiting">${esc(L.name)} is saying the clue out loud</div>`;
+    if (ph === "guess" && local){
+      side = localGuessSide(timer);
+    } else if (ph === "guess"){
       const gs = guesserPids(), done = gs.filter(q => H.votes[q] && H.votes[q].locked).length;
       side = `<div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:10px"><div class="label" style="margin:0">${VOTE_INFO[S.vote][0]} voting · ${done}/${gs.length} locked</div>${H.deadline?timer:""}</div>
@@ -737,58 +1015,85 @@ function renderGameScreen(){
       const rows = guesserPids().map((q,k) => { const p = P(q), v = H.votes[q], d = v ? cheb([v.x,v.y],H.target) : null;
         const b = d===0?`<span class="badge b0">Exact</span>`:d===1?`<span class="badge b1">1 away</span>`:d===2?`<span class="badge b2">2 away</span>`:`<span class="badge">${v?"Miss":"No vote"}</span>`;
         const bet = H.betWinners.includes(q) ? `<span class="badge bonus">Bet +${R.betWin}</span>` : "";
-        return `<div class="sr" style="animation-delay:${.95+k*.07}s"><div></div>${chipFor(p,"sm")}<div class="nm">${esc(p.name)}</div><span>${bet} ${b}</span><div class="sc" style="color:${H.gains[q]?"var(--ok)":"var(--faint)"}">+${H.gains[q]||0}</div></div>`; }).join("");
+        return `<div class="sr" style="animation-delay:${revealImpact(H.target)/1000+.3+k*.08}s"><div></div>${chipFor(p,"sm")}<div class="nm">${esc(p.name)}</div><span>${bet} ${b}</span><div class="sc" style="color:${H.gains[q]?"var(--ok)":"var(--faint)"}">+${H.gains[q]||0}</div></div>`; }).join("");
       const base = (H.gains[lead]||0) - H.bonus, nx = P(nextLeaderPid()), last = H.turn >= H.total-1;
       side = `<div class="card res"><div class="label">The answer · ${H.target[0]}, ${H.target[1]}</div>${rows}
-        <div class="sr" style="animation-delay:${.95+guesserPids().length*.07}s"><div></div>${chipFor(L,"sm")}<div class="nm">${esc(L.name)}<small>clue giver</small></div>
+        <div class="sr" style="animation-delay:${revealImpact(H.target)/1000+.3+guesserPids().length*.08}s"><div></div>${chipFor(L,"sm")}<div class="nm">${esc(L.name)}<small>clue giver</small></div>
           <span>${H.bonus?`<span class="badge bonus">Bonus +${H.bonus}</span> `:""}<span class="badge">${base} close</span></span><div class="sc" style="color:${H.gains[lead]?"var(--ok)":"var(--faint)"}">+${H.gains[lead]||0}</div></div>
         <button class="btn primary lg block" id="next" style="margin-top:14px">${last?"Final results":`Next: ${esc(nx?nx.name:"")}`} ${ic("arrowr")}</button></div>`;
     }
-    grid = gridHTML({ cat, target: ph==="reveal" ? H.target : null, items, mode: ph==="reveal"?"reveal":"plain", drop:hostDrop, pop:hostPop });
+    gopts = { cat, target: ph==="reveal" ? H.target : null, items, mode: ph==="reveal"?"reveal":"plain", drop:hostDrop, pop:hostPop, clickable: local && ph === "guess" };
   } else if (ph === "plot"){
     const locked = H.players.filter(p => H.answers[p.pid] && H.answers[p.pid].locked).length;
-    head = `<div class="waiting">Everyone is naming something and placing it <span class="dots"><i></i><i></i><i></i></span></div>`;
-    side = `<div class="card"><div class="row" style="justify-content:space-between;margin-bottom:10px"><div class="label" style="margin:0">Plotting · ${locked}/${H.players.length} locked</div>${timer}</div>
+    head = `<div class="waiting">${fixedSquares() ? "Everyone has a secret square. Name something that belongs on yours" : "Everyone is naming something and picking its square"} <span class="dots"><i></i><i></i><i></i></span></div>`;
+    side = `<div class="card"><div class="row" style="justify-content:space-between;margin-bottom:10px"><div class="label" style="margin:0">Writing · ${locked}/${H.players.length} locked</div>${timer}</div>
       <div class="plist">${H.players.map(p => { const a = H.answers[p.pid];
-        return `<div class="pl ${isOnline(p.pid)?"":"off"}">${chipFor(p)}${esc(p.name)}<span class="st">${a&&a.locked?`<span class="badge ok">Locked</span>`:a&&a.text?"Placing…":"Thinking…"}</span></div>`; }).join("")}</div>
-      <button class="btn primary lg block" id="drop" style="margin-top:12px" ${Object.keys(H.answers).length?"":"disabled"}>Reveal answers now</button></div>`;
-    grid = gridHTML({ cat, items:[], mode:"plain" });
-  } else if (ph === "pvote" || ph === "presult"){
-    const res = ph === "presult", T = H.tally || {};
-    const shown = res ? H.aorder : H.aorder.slice(0, revealStep);
-    const items = shown.map((a, i) => { const an = H.answers[a], p = P(a) || { color:"#111318", av:"fox", name:"?" };
-      const voters = res ? Object.entries(H.pv).filter(([,t]) => t === a).map(([v]) => P(v)).filter(Boolean) : [];
-      return { x:an.x, y:an.y, color: res ? p.color : "#2b2e36", html:`<span class="nm ans">${res?"":`<b>${H.aorder.indexOf(a)+1}</b> `}${esc(an.text)}</span>`, chips: voters.map(v=>({ color:v.color })) }; });
-    head = `<div class="waiting">${res ? "The votes are in" : "Vote on your phone: which answer is placed best?"} ${res?"":timer}</div>`;
-    if (!res){
-      side = `<div class="card"><div class="label">Answers · ${Object.keys(H.pv).length}/${plotVoters().length} voted</div>
-        <ol class="alist">${shown.map((a,i)=>`<li><b>${i+1}</b> ${esc(H.answers[a].text)} <span class="muted">· ${H.answers[a].x}, ${H.answers[a].y}</span></li>`).join("")}</ol>
-        <button class="btn primary lg block" id="drop" style="margin-top:12px">End voting</button></div>`;
-    } else {
-      const rank = H.aorder.slice().sort((a,b)=>(T.votes[b]||0)-(T.votes[a]||0));
-      const nx = P(nextLeaderPid()), last = H.turn >= H.total-1;
-      side = `<div class="card res"><div class="label">Best placed</div>
-        ${rank.map((a,k)=>{ const p = P(a); if (!p) return ""; const n = T.votes[a]||0;
-          return `<div class="sr" style="animation-delay:${.2+k*.08}s"><div class="rk">${k+1}</div>${chipFor(p,"sm")}<div class="nm">${esc(H.answers[a].text)}<small>${esc(p.name)}</small></div>
-            <span>${T.nailed.includes(a)?`<span class="badge bonus">Nailed it</span> `:""}${T.hotTop.includes(a)?`<span class="badge hot">Hot take</span> `:""}<span class="badge">${n} vote${n===1?"":"s"}</span></span><div class="sc" style="color:${H.gains[a]?"var(--ok)":"var(--faint)"}">+${H.gains[a]||0}</div></div>`; }).join("")}
-        <button class="btn primary lg block" id="next" style="margin-top:14px">${last?"Final results":`Next picker: ${esc(nx?nx.name:"")}`} ${ic("arrowr")}</button></div>`;
-    }
-    grid = gridHTML({ cat, items, mode:"plain" });
+        return `<div class="pl ${isOnline(p.pid)?"":"off"}">${chipFor(p)}${esc(p.name)}<span class="st">${a&&a.locked?`<span class="badge ok">Locked</span>`:a&&a.text?"Writing…":"Thinking…"}</span></div>`; }).join("")}</div>
+      <button class="btn primary lg block" id="drop" style="margin-top:12px" ${Object.values(H.answers).some(a=>a.text)?"":"disabled"}>Start placing now</button></div>`;
+    gopts = { cat, items:[], mode:"plain" };
+  } else if (ph === "place"){
+    const ps = placers(), locked = ps.filter(q => H.pglock[q]).length;
+    head = `<div class="waiting">On your phone: put every answer where you think it belongs ${timer}</div>`;
+    side = `<div class="card"><div class="label">${H.aorder.length} answers</div>
+        <ol class="alist">${H.aorder.map((a,i)=>`<li style="animation-delay:${i*.06}s"><b>${i+1}</b> ${esc(H.answers[a].text)}</li>`).join("")}</ol></div>
+      <div class="card"><div class="label">Placing · ${locked}/${ps.length} locked</div>
+      <div class="plist">${ps.map(q => { const p = P(q), n = Object.keys(H.pg[q]||{}).length, need = H.aorder.filter(a => a !== q).length;
+        return `<div class="pl ${isOnline(q)?"":"off"}">${chipFor(p)}${esc(p.name)}<span class="st">${H.pglock[q]?`<span class="badge ok">Locked</span>`:`${n}/${need}`}</span></div>`; }).join("")}</div>
+      <button class="btn primary lg block" id="drop" style="margin-top:12px" ${Object.keys(H.pg).length?"":"disabled"}>Reveal now</button></div>`;
+    gopts = { cat, items:[], mode:"plain" };
+  } else if (ph === "preveal"){
+    const k = H.rstep, n = H.aorder.length, r = H.rres.per[k], au = P(r.a) || { name:"?", color:"#5b6574", av:"fox" }, text = H.answers[r.a].text;
+    const imp = revealImpact(answerSq(r.a), RULES.plotPre) / 1000, R = RULES.plot, pm = pmapHost();
+    clue = text; clueLabel = `Answer ${k+1} of ${n}`;
+    const rows = Object.keys(r.guesses).sort((a,b) => r.dist[a]-r.dist[b]).map((q,i) => { const p = P(q); if (!p) return "";
+      return `<div class="sr" style="animation-delay:${imp+.35+i*.07}s"><div></div>${chipFor(p,"sm")}<div class="nm">${esc(p.name)}</div><span>${distBadge(r.dist[q])}</span><div class="sc" style="color:${r.gains[q]?"var(--ok)":"var(--faint)"}">+${r.gains[q]||0}</div></div>`; }).join("");
+    side = `<div class="card res"><div class="row" style="justify-content:space-between;margin-bottom:8px"><div class="label" style="margin:0">Answer ${k+1} of ${n} · ${answerSq(r.a).join(", ")}</div><div class="stepdots">${H.aorder.map((_,i)=>`<i class="${i<k?"done":i===k?"on":""}"></i>`).join("")}</div></div>
+      <div class="sr authrow" style="animation-delay:${imp+.15}s"><div></div>${chipFor(au,"sm")}<div class="nm">${esc(au.name)}<small>wrote it</small></div>
+        <span>${r.bonus?`<span class="badge bonus">Bonus +${r.bonus}</span>`:""}</span><div class="sc" style="color:${r.gains[r.a]?"var(--ok)":"var(--faint)"}">+${r.gains[r.a]||0}</div></div>
+      ${rows || `<p class="muted" style="margin:8px 0 0">Nobody placed this one.</p>`}
+      <button class="btn primary lg block" id="drop" style="margin-top:14px">${k >= n-1 ? "Round results" : "Next answer"} ${ic("arrowr")}</button></div>`;
+    gopts = { cat, target:answerSq(r.a), items: plotMapItems(H.rres.per.map(q => ({ id:q.a, x:H.answers[q.a].x, y:H.answers[q.a].y, guesses:q.guesses })).slice(0, k+1), a => H.answers[a].text, pm, k, false),
+      mode:"reveal", drop:hostDrop, pre:RULES.plotPre, key:"step"+k };
+  } else if (ph === "presult"){
+    const gains = H.gains || {}, pm = pmapHost(), nx = P(nextLeaderPid()), last = H.turn >= H.total-1;
+    head = `<div class="waiting">${H.aorder.length ? "The finished map" : "Not enough answers this round"}</div>`;
+    const order = H.players.slice().sort((a,b) => (gains[b.pid]||0) - (gains[a.pid]||0));
+    side = `<div class="card res"><div class="label">This round</div>
+      ${order.map((p,i) => { const a = H.answers[p.pid] && H.aorder.includes(p.pid) ? H.answers[p.pid].text : "";
+        return `<div class="sr" style="animation-delay:${.15+i*.06}s"><div class="rk">${rankOf(order.map(q=>({ pid:q.pid, score:gains[q.pid]||0 })), p.pid)}</div>${chipFor(p,"sm")}<div class="nm">${esc(p.name)}${a?`<small>“${esc(a)}”</small>`:""}</div><span></span><div class="sc" style="color:${gains[p.pid]?"var(--ok)":"var(--faint)"}">+${gains[p.pid]||0}</div></div>`; }).join("")}
+      <button class="btn primary lg block" id="next" style="margin-top:14px">${last?"Final results":`Next picker: ${esc(nx?nx.name:"")}`} ${ic("arrowr")}</button></div>`;
+    gopts = { cat, items: plotMapItems(H.aorder.map(a => ({ id:a, x:H.answers[a].x, y:H.answers[a].y, guesses:{} })), a => H.answers[a].text, pm, -1, false), mode:"plain" };
   }
+  grid = gridHTML(gopts);
+  // If the board hasn't changed (e.g. someone's connection blinked during the reveal), keep the one on screen
+  // so its animation isn't cut off, and the iPad doesn't redraw 100 squares for nothing.
+  const boardKey = gridHTML({ ...gopts, drop:false, pop:null }) + (gopts.key || "") + (shuffling ? "s" : "");
+  const oldArea = $("#game .board-area");
   const pct = Math.round((H.turn + (["reveal","presult"].includes(ph)?1:0)) / Math.max(1,H.total) * 100);
   $("#app").innerHTML = `<section id="game">
     <div class="card main">
-      <div class="cathead">${ph==="pick" ? `<div class="topic"><div class="ico">${ic("dice")}</div><h2>${GAME_LABEL[S.game]}</h2></div>` : topicHTML(cat)}${head}</div>
-      <div class="board-area">${grid}</div>
+      <div class="cathead">${ph==="pick" && !shown ? topicSmall({ ic:"dice", name:GAME_LABEL[S.game] }, "Game") : topicSmall(cat)}${head}</div>
+      ${clue ? `<div class="cluebar"><small>${clueLabel}</small><div class="t">${esc(clue)}</div></div>` : ""}
+      <div class="board-area ${shuffling?"shuffling":""}">${grid}</div>
     </div>
     <div class="side">
-      <div class="card joinchip"><div><small>Join · ${esc(shortUrl())}</small><div class="c">${H.code}</div></div>${statusDot()}</div>
+      ${local ? `<div class="card joinchip">${brand()}<span class="badge">One device</span></div>`
+              : `<div class="card joinchip"><div><small>Join · ${esc(shortUrl())}</small><div class="c">${H.code}</div></div>${statusDot()}</div>`}
       <div class="row prog">Turn ${Math.min(H.turn+1,H.total)} of ${H.total}<div class="bar"><i style="width:${pct}%"></i></div></div>
       ${side}<div class="card">${standingsHTML(hostPlayersView(), ["reveal","presult"].includes(ph) ? H.gains : H.lastGains, lead, null, ["reveal","presult"].includes(ph) || !H.lastGains ? "Standings" : "Standings · last round")}</div>
       <button class="btn sm" id="tolobby">${ic("x")} End game</button>
     </div>
-  </section>`;
+  </section>${overlay}`;
+  const newArea = $("#game .board-area");
+  if (newArea){
+    if (oldArea && oldArea.dataset.key === boardKey && !gopts.pop) newArea.replaceWith(oldArea);
+    else newArea.dataset.key = boardKey;
+  }
   hostDrop = false; hostPop = null;
+  if (local){
+    const ts = $("#ltsel"); if (ts) ts.onchange = () => { localIdeas = null; localIdeaPicked = null; onHostMsg(conns.get(leaderPid()), { t:"act", a:"topic", v:+ts.value }); };
+    const cl = $("#lclue"); if (cl) cl.oninput = () => localClue = cl.value;
+  }
   const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
   on("#drop", () => hostAction("drop"));
   on("#next", nextTurn);
@@ -836,40 +1141,114 @@ const PH = {
 };
 let V = null, phoneLocal = false;
 let phonePeer = null, phoneConn = null, phoneConnected = false, everJoined = false, phoneRetryT = null, joinTimeout = null;
-let phoneKey = "", readEnd = null, leftEnd = null, phoneTickT = null, drafts = {}, dropAnim = false, hostToolsOpen = false;
+let phoneKey = "", readEnd = null, leftEnd = null, phoneTickT = null, drafts = {}, dropAnim = false, hostToolsOpen = false, placeSel = null;
+let ideaList = null, ideaPicked = null;   // Suggestions: the ideas on screen, and the one the player chose
+// Suggestions on a phone: open/shuffle/close the ideas, and use one as your clue (Classic) or answer (Plot It)
+document.addEventListener("click", e => {
+  if (mode !== "phone" || !V || !V.settings || !V.settings.ideas || !V.cat) return;
+  if (e.target.closest("[data-idea-open],[data-idea-more]")){ ideaList = ideasFor(V.cat.name, 6, ideaList || []); return renderPhone(); }
+  if (e.target.closest("[data-idea-close]")){ ideaList = null; return renderPhone(); }
+  const b = e.target.closest("[data-idea]"); if (!b) return;
+  const idea = b.dataset.idea;
+  if (V.phase === "read"){ drafts.clue = idea; const c = $("#clue"); if (c) c.value = idea; ideaPicked = idea; renderPhone(); }
+  else if (V.phase === "plot"){
+    if (V.myAnswer && V.myAnswer.locked) return toast("Tap Change to edit your answer.");
+    drafts.ptext = idea; const t = $("#ptext"); if (t) t.value = idea; ideaPicked = idea;
+    psend({ t:"answer", text:idea }); renderPhone();
+  }
+});
 
-function phoneConnect(){
-  clearTimeout(phoneRetryT);
-  const open = () => {
-    try { if (phoneConn) phoneConn.close(); } catch(e){}
-    phoneConn = phonePeer.connect(PREFIX + PH.code, { reliable:true });
-    clearTimeout(joinTimeout);
-    joinTimeout = setTimeout(() => { if (!phoneConnected) retryOrFail(); }, 9000);
-    phoneConn.on("open", () => { phoneConnected = true; clearTimeout(joinTimeout); phoneConn.send({ t:"join", pid:PH.pid, name:PH.name, color:PH.color, av:PH.av }); });
-    phoneConn.on("data", onPhoneMsg);
-    phoneConn.on("close", () => { phoneConnected = false; renderPhone(); scheduleRetry(); });
-    phoneConn.on("error", () => {});
-  };
-  if (!phonePeer || phonePeer.destroyed){
-    phonePeer = new Peer({ debug: 1 });
-    phonePeer.on("open", open);
-    phonePeer.on("disconnected", () => { try { phonePeer.reconnect(); } catch(e){} });
-    phonePeer.on("error", e => { if (e.type === "peer-unavailable") retryOrFail(); else scheduleRetry(); });
-  } else if (phonePeer.open) open();
-  else { try { phonePeer.reconnect(); } catch(e){} }
+/* Joining takes two steps: register this phone with the PeerJS server, then open a direct link to the host.
+   The first step starts as soon as the join screen shows (while the player types their name), so tapping
+   Join only has to do the second. A slow link is never reported as "no game": only the server saying the
+   code doesn't exist does that. */
+let phoneWantConn = false, joinStart = 0, lastHostMsg = 0, phonePingT = null;
+const JOIN_GIVE_UP_MS = 30000;
+function ensurePhonePeer(){
+  if (phonePeer && !phonePeer.destroyed){
+    if (phonePeer.disconnected){ try { phonePeer.reconnect(); } catch(e){} }
+    return phonePeer;
+  }
+  const peer = phonePeer = new Peer(PEER_OPTS);
+  peer.on("open", () => { if (phonePeer === peer && phoneWantConn) openPhoneConn(); });
+  peer.on("disconnected", () => setTimeout(() => { try { if (phonePeer === peer && !peer.destroyed && peer.disconnected) peer.reconnect(); } catch(e){} }, 1000));
+  peer.on("error", e => {
+    if (phonePeer !== peer || !phoneWantConn) return;
+    if (e.type === "peer-unavailable") return noGame();
+    if (!phoneConnected) scheduleRetry();
+  });
+  return peer;
 }
-function retryOrFail(){ if (!everJoined){ renderJoin(`No game found with code ${PH.code}. Check the code on the host’s screen.`); return; } scheduleRetry(); }
-function scheduleRetry(){ clearTimeout(phoneRetryT); phoneRetryT = setTimeout(() => { if (!phoneConnected && mode === "phone") phoneConnect(); }, 2500); }
+function phoneConnect(){
+  clearTimeout(phoneRetryT); phoneWantConn = true;
+  if (!everJoined && !joinStart) joinStart = now();
+  const peer = ensurePhonePeer();
+  if (peer.open) openPhoneConn();
+  clearInterval(phonePingT); phonePingT = setInterval(phoneHeartbeat, PING_MS);
+}
+function openPhoneConn(){
+  if (phoneConnected && phoneConn && phoneConn.open) return;
+  try { if (phoneConn) phoneConn.close(); } catch(e){}
+  const c = phoneConn = phonePeer.connect(PREFIX + PH.code, { reliable:true, serialization:"json" });
+  clearTimeout(joinTimeout);
+  joinTimeout = setTimeout(() => { if (phoneConn === c && !c.open) joinSlow(); }, 5000);
+  c.on("open", () => {
+    if (phoneConn !== c) return;
+    phoneConnected = true; lastHostMsg = now(); clearTimeout(joinTimeout);
+    c.send({ t:"join", pid:PH.pid, dev:DEV, name:PH.name, color:PH.color, av:PH.av });
+  });
+  c.on("data", m => { if (phoneConn === c) onPhoneMsg(m); });
+  c.on("close", () => { if (phoneConn !== c) return; phoneConnected = false; renderPhone(); scheduleRetry(); });
+  c.on("error", () => {});
+}
+function joinSlow(){
+  if (everJoined || !phoneWantConn) return;
+  if (now() - joinStart > JOIN_GIVE_UP_MS){
+    stopPhoneConn();
+    return renderJoin(`Couldn’t reach room ${PH.code}. Make sure the host’s screen is still open, then try again. If you’re on Wi-Fi, switching to mobile data can help.`);
+  }
+  const b = $("#joinb"); if (b) b.textContent = "Still connecting…";
+  // keep the same attempt alive (restarting would throw away the progress); check again shortly
+  clearTimeout(joinTimeout); joinTimeout = setTimeout(() => { if (!phoneConnected) joinSlow(); }, 5000);
+}
+function noGame(){
+  if (everJoined) return scheduleRetry();   // the host is probably reloading: keep trying
+  stopPhoneConn();
+  renderJoin(`No game found with code ${PH.code}. Check the code on the host’s screen.`);
+}
+function stopPhoneConn(){
+  phoneWantConn = false; phoneConnected = false; joinStart = 0;
+  clearTimeout(joinTimeout); clearTimeout(phoneRetryT); clearInterval(phonePingT);
+  try { if (phoneConn) phoneConn.close(); } catch(e){} phoneConn = null;
+}
+function forceReconnect(){
+  phoneConnected = false;
+  try { if (phoneConn) phoneConn.close(); } catch(e){} phoneConn = null;
+  renderPhone(); phoneConnect();
+}
+// ping the host every few seconds; if it goes quiet, the link is dead even if it still looks open
+function phoneHeartbeat(){
+  if (phoneLocal || !phoneWantConn) return;
+  if (phoneConnected && phoneConn && phoneConn.open){
+    if (everJoined && now() - lastHostMsg > STALE_MS) return forceReconnect();
+    try { phoneConn.send({ t:"ping" }); } catch(e){}
+  }
+  if (!everJoined && joinStart && !phoneConnected && now() - joinStart > JOIN_GIVE_UP_MS) joinSlow();
+}
+function scheduleRetry(){ clearTimeout(phoneRetryT); phoneRetryT = setTimeout(() => { if (!phoneConnected && phoneWantConn && mode === "phone") phoneConnect(); }, everJoined ? 1500 : 2500); }
 function psend(m){
   if (phoneLocal){ const c = conns.get(PH.pid); if (c) onHostMsg(c, m); return; }
   if (phoneConn && phoneConn.open) phoneConn.send(m); else toast("Reconnecting… try again in a moment");
 }
 function onPhoneMsg(m){
   if (!m) return;
-  if (m.t === "error"){ if (!everJoined){ phoneConnected = false; try{phoneConn.close()}catch(e){} renderJoin(m.msg); } else toast(m.msg); return; }
-  if (m.t === "kicked"){ everJoined = false; try{phoneConn.close()}catch(e){} renderJoin("The host removed you from this game."); return; }
+  lastHostMsg = now();
+  if (m.t === "pong") return;
+  if (m.t === "error"){ if (!everJoined && !phoneLocal){ stopPhoneConn(); renderJoin(m.msg); } else toast(m.msg); return; }
+  if (m.t === "kicked"){ everJoined = false; stopPhoneConn(); renderJoin("The host removed you from this game."); return; }
   if (m.t !== "state") return;
-  everJoined = true; mode = "phone";
+  if (!everJoined && !phoneLocal) stat("join");
+  everJoined = true; joinStart = 0; mode = "phone";
   if (V && ((V.phase === "guess" && m.phase === "reveal"))) dropAnim = true;
   V = m;
   readEnd = m.readLeft !== null ? now() + m.readLeft : null;
@@ -905,9 +1284,11 @@ function renderJoin(err, hosting){
     const c = $("#code").value.toUpperCase().replace(/[^A-Z]/g,"");
     if (c.length !== 4) return toast("Room codes are 4 letters.");
     PH.code = c; $("#joinb").disabled = true; $("#joinb").textContent = "Joining…";
-    everJoined = false; mode = "phone"; phoneConnect();
+    everJoined = false; joinStart = 0; mode = "phone"; phoneConnect();
   };
-  $("#back").onclick = () => { history.replaceState(null, "", location.pathname); renderLanding(); };
+  $("#back").onclick = () => { stopPhoneConn(); history.replaceState(null, "", location.pathname); renderLanding(); };
+  // start talking to the connection server now, while the player types
+  if (!hosting) try { ensurePhonePeer(); } catch(e){}
 }
 
 /* ---------- phone screens ----------
@@ -920,7 +1301,7 @@ function renderPhone(){
   const role = ["lobby","end"].includes(V.phase) ? "" : isLeader ? "lead" : "play";
   const k = [V.phase, V.turn, role, V.code, V.settings.game].join("|");
   if (k !== phoneKey){
-    phoneKey = k; drafts = {};
+    phoneKey = k; drafts = {}; ideaList = null; ideaPicked = null;
     $("#app").innerHTML = `<section class="phone"><div id="ph-head"></div><div id="ph-host"></div><div id="ph-body" class="stack"></div></section>`;
     shellFor(role, plot);
   }
@@ -1024,8 +1405,11 @@ function shellFor(role, plot){
       + card(`<div id="r-grid"></div>`, "gridcard")
       + (role === "lead" && !plot ? card(`<div class="label">Your clue</div>
           <input type="text" id="clue" maxlength="60" placeholder="Type it, or just say it out loud">
+          <div id="ideabox" style="margin-top:10px"></div>
           <button class="btn primary lg block" id="sendclue" style="margin-top:10px"></button>`) : card(`<p class="muted" style="margin:0" id="r-msg"></p>`));
     const cl = $("#clue"); if (cl) cl.oninput = e => drafts.clue = e.target.value;
+    // after picking an idea, the clue giver taps the grid to put their square where it belongs
+    b.addEventListener("click", e => { const c = e.target.closest(".cell"); if (c && role === "lead" && !plot && ideaPicked) psend({ t:"ideasq", x:+c.dataset.x, y:+c.dataset.y }); });
     const sc = $("#sendclue"); if (sc) sc.onclick = () => psend({ t:"clue", clue: drafts.clue || "" });
     return;
   }
@@ -1038,7 +1422,8 @@ function shellFor(role, plot){
     return;
   }
   if (ph === "guess"){
-    b.innerHTML = card(`<div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap"><div style="min-width:0"><div class="label" id="q-who"></div><div id="q-clue" class="big-clue left"></div></div><div class="timer" id="ptimer"></div></div><div id="q-axes" style="margin-top:10px"></div>`)
+    b.innerHTML = card(`<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div id="q-cat" style="min-width:0"></div><div class="timer" id="ptimer"></div></div>
+        <div class="label" id="q-who" style="text-align:center;margin:14px 0 2px"></div><div id="q-clue" class="big-clue"></div><div id="q-axes" style="margin-top:12px"></div>`)
       + card(`<div id="q-grid"></div>`, "gridcard") + `<div id="q-act"></div><div id="q-bet"></div>`;
     b.addEventListener("click", e => {
       const c = e.target.closest(".cell");
@@ -1055,36 +1440,52 @@ function shellFor(role, plot){
     return;
   }
   if (ph === "reveal"){
-    b.innerHTML = card(`<div id="rv-box"></div>`, "result") + card(`<div id="rv-grid"></div>`, "gridcard") + `<div id="rv-next"></div>` + card(`<div id="stand"></div>`);
+    b.innerHTML = card(`<div id="rv-box"></div>`, "result rvwait") + card(`<div id="rv-grid"></div>`, "gridcard") + `<div id="rv-next"></div>` + card(`<div id="stand"></div>`);
     b.addEventListener("click", e => { if (e.target.closest("#nextb")) psend({ t:"next" }); });
     return;
   }
+  const head = id => card(`<div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap"><div id="${id}" style="min-width:0"></div><div class="timer" id="ptimer"></div></div>`);
   if (ph === "plot"){
-    b.innerHTML = card(`<div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap"><div id="p-cat" style="min-width:0"></div><div class="timer" id="ptimer"></div></div>`)
-      + card(`<div class="label">Your answer</div><input type="text" id="ptext" maxlength="40" placeholder="Name something that fits">
-          <p class="muted small" style="margin:8px 0 0">Then tap where it belongs on the grid.</p>`)
+    const fixed = V.squares !== "free";
+    b.innerHTML = head("p-cat")
+      + card(`<div id="p-sq"></div><input type="text" id="ptext" maxlength="40" placeholder="${fixed ? "Something that belongs on your square" : "Name something that fits"}" autocomplete="off">
+          <div id="ideabox" style="margin-top:10px"></div>
+          <p class="muted small" style="margin:8px 0 0">${fixed ? "Everyone else will try to place it, so make it findable. You score when they land close." : "Then tap the square where it belongs. Everyone else will try to find it."}</p>`)
       + card(`<div id="p-grid"></div>`, "gridcard") + `<div id="p-act"></div>`;
     const t = $("#ptext"); let tT;
     t.oninput = e => { drafts.ptext = e.target.value; clearTimeout(tT); tT = setTimeout(() => psend({ t:"answer", text:drafts.ptext }), 350); };
     b.addEventListener("click", e => {
       const c = e.target.closest(".cell");
-      if (c){ if (V.myAnswer && V.myAnswer.locked) return toast("Tap Change to edit your answer."); return psend({ t:"answer", text: drafts.ptext ?? (V.myAnswer && V.myAnswer.text) ?? "", x:+c.dataset.x, y:+c.dataset.y }); }
+      if (c && !fixed){ if (V.myAnswer && V.myAnswer.locked) return toast("Tap Change to edit your answer."); return psend({ t:"answer", text: drafts.ptext ?? (V.myAnswer && V.myAnswer.text) ?? "", x:+c.dataset.x, y:+c.dataset.y }); }
       if (e.target.closest("#plockb")){ if (drafts.ptext !== undefined) psend({ t:"answer", text:drafts.ptext }); return psend({ t:"plock" }); }
       if (e.target.closest("#punlockb")) return psend({ t:"punlock" });
       if (e.target.closest("#pdropb")) return psend({ t:"drop" });
     });
     return;
   }
-  if (ph === "pvote"){
-    b.innerHTML = card(`<div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap"><div id="v-cat" style="min-width:0"></div><div class="timer" id="ptimer"></div></div>`)
-      + card(`<div id="v-grid"></div>`, "gridcard")
-      + card(`<div class="label">Which answer is placed best?</div><div class="vlist" id="v-best"></div>`)
-      + card(`<div class="label">Most misplaced? (optional)</div><div class="vlist" id="v-hot"></div>`) + `<div id="v-end"></div>`;
+  if (ph === "place"){
+    placeSel = null;
+    b.innerHTML = head("g-cat") + card(`<div id="g-pick"></div>`, "placer") + card(`<div id="g-grid"></div>`, "gridcard") + `<div id="g-act"></div>`;
     b.addEventListener("click", e => {
-      const v = e.target.closest("[data-vbest]"); if (v) return psend({ t:"pvote", on:v.dataset.vbest });
-      const h = e.target.closest("[data-vhot]"); if (h) return psend({ t:"phot", on: h.dataset.vhot === "none" ? null : h.dataset.vhot });
-      if (e.target.closest("#vendb")) psend({ t:"drop" });
+      const ch = e.target.closest("[data-pick]"); if (ch){ placeSel = ch.dataset.pick; return renderPhone(); }
+      const c = e.target.closest(".cell");
+      if (c){
+        if (V.myLocked) return toast("Tap Change to move your answers.");
+        if (!placeSel) return toast("Pick an answer first.");
+        const on = placeSel, x = +c.dataset.x, y = +c.dataset.y;
+        V.myGuesses = { ...V.myGuesses, [on]: [x, y] };   // show it right away; the host confirms
+        const next = V.answers.find(a => !a.mine && !V.myGuesses[a.id]); if (next) placeSel = next.id;
+        psend({ t:"guess", on, x, y }); return renderPhone();
+      }
+      if (e.target.closest("#glockb")) return psend({ t:"glock" });
+      if (e.target.closest("#gunlockb")) return psend({ t:"gunlock" });
+      if (e.target.closest("#gdropb")) return psend({ t:"drop" });
     });
+    return;
+  }
+  if (ph === "preveal"){
+    b.innerHTML = card(`<div id="pv-box"></div>`, "result") + card(`<div id="pv-grid"></div>`, "gridcard") + `<div id="pv-next"></div>`;
+    b.addEventListener("click", e => { if (e.target.closest("#pvnextb")) psend({ t:"drop" }); });
     return;
   }
   if (ph === "presult"){
@@ -1147,7 +1548,9 @@ function updatePhone(me, isLeader, plot){
   }
   if (ph === "read"){
     patch("#r-cat", topicHTML(cat) + `<div style="margin-top:10px">${axesHTML(cat)}</div>`);
-    patch("#r-grid", gridHTML({ cat, target: isLeader && !plot ? V.target : null, items:[], mode:"plain" }));
+    patch("#r-grid", gridHTML({ cat, target: isLeader && !plot ? V.target : null, items:[], mode:"plain", clickable: isLeader && !plot && !!ideaPicked }));
+    if (isLeader && !plot) patch("#ideabox", !V.settings.ideas ? "" : ideaBoxHTML(cat.name, ideaList,
+      ideaPicked ? `Now tap the grid to put “${esc(ideaPicked)}” where it belongs. Your secret square moves there.` : "Tap one to use it as your clue."));
     const m = $("#r-msg"); if (m) m.textContent = plot ? "Plotting starts when the timer ends. Think of something that fits." : `${L.name} sends the clue when the timer ends. Voting opens then.`;
     phoneTick();
     return;
@@ -1163,6 +1566,7 @@ function updatePhone(me, isLeader, plot){
   }
   if (ph === "guess"){
     const mine = (V.votes||[]).find(v => v.pid === V.you), mode_ = V.settings.vote;
+    patch("#q-cat", topicSmall(cat));
     patch("#q-who", `Clue from ${esc(L.name)} · ${VOTE_INFO[mode_][0]} voting`);
     patch("#q-clue", V.clue ? esc(V.clue) : `<span class="muted" style="font-size:1rem">Listen for the clue</span>`);
     patch("#q-axes", axesHTML(cat));
@@ -1187,49 +1591,85 @@ function updatePhone(me, isLeader, plot){
     else { const d = cheb([mine.x,mine.y], V.target); line = d===0 ? "Exact square!" : d===1 ? "One square away." : d===2 ? "Two squares away." : "Not close this time."; }
     if (V.betWinners && V.betWinners.includes(V.you)) line += ` Your side bet paid off (+${RULES.classic.betWin}).`;
     patch("#rv-box", `<div class="label">Answer ${V.target[0]}, ${V.target[1]}</div><div class="pts" style="color:${gain?"var(--ok)":"var(--faint)"}">+${gain}</div><p class="muted" style="margin:6px 0 0">${line}</p>`);
+    const rb = $("#rv-box"); if (rb && rb.parentElement) rb.parentElement.style.animationDelay = (revealImpact(V.target)/1000 + .25) + "s";
     const rg = $("#rv-grid"); if (rg && !rg.dataset.done){ rg.innerHTML = gridHTML({ cat, target:V.target, items: voteItems(false), mode:"reveal", drop:true }); rg.dataset.done = "1"; }
     patch("#rv-next", nextButton(me, isLeader));
     patch("#stand", standingsHTML(V.players, V.gains, V.leader, V.you));
     return;
   }
   if (ph === "plot"){
-    const a = V.myAnswer;
+    const a = V.myAnswer, fixed = V.squares !== "free";
     patch("#p-cat", topicHTML(cat) + `<div style="margin-top:10px">${axesHTML(cat)}</div>`);
+    patch("#p-sq", fixed && a ? `<div class="mysq"><span class="smark"></span><div><div class="label" style="margin:0">Your secret square</div><div class="c">${a.x}, ${a.y}</div></div></div>`
+                              : `<div class="label">Your answer</div>`);
     const t = $("#ptext"); if (t && document.activeElement !== t && drafts.ptext === undefined && a) t.value = a.text || "";
     if (t) t.disabled = !!(a && a.locked);
-    patch("#p-grid", gridHTML({ cat, items: a && a.x ? [{ x:a.x, y:a.y, color:me.color, html:`<span class="nm">${avSvg(me.av)}</span>`, mine:true, tentative:!a.locked }] : [], mode:"plain", clickable: !(a && a.locked) }));
+    patch("#ideabox", !V.settings.ideas || (a && a.locked) ? "" : ideaBoxHTML(cat.name, ideaList,
+      ideaPicked ? (fixed ? `Using “${esc(ideaPicked)}”. Lock it in when you’re happy.` : `Now tap the grid to place “${esc(ideaPicked)}” where it belongs.`)
+                 : fixed ? "Tap one to use it as your answer." : "Tap one to use it, then tap the grid to place it."));
+    // fixed squares: show the square with the answer frame; free: show where you put it
+    patch("#p-grid", fixed ? gridHTML({ cat, target: a && a.x ? [a.x, a.y] : null, items:[], mode:"plain" })
+      : gridHTML({ cat, items: a && a.x ? [{ x:a.x, y:a.y, color:me.color, html:`<span class="nm">${avSvg(me.av)}</span>`, mine:true, tentative:!a.locked }] : [], mode:"plain", clickable: !(a && a.locked) }));
     const text = drafts.ptext ?? (a && a.text) ?? "";
     let act;
     if (a && a.locked) act = `<div class="card row" style="justify-content:space-between"><span class="badge ok">${ic("check")} “${esc(a.text)}” at ${a.x}, ${a.y}</span><button class="btn sm" id="punlockb">Change</button></div>`;
     else act = `<button class="btn primary lg block" id="plockb" ${text.trim() && a && a.x ? "" : "disabled"}>${ic("check")} Lock in my answer</button>`;
-    if (isLeader) act += `<button class="btn block" id="pdropb" style="margin-top:8px" ${V.allPlaced?"":"disabled"}>Reveal answers now</button>
-      <p class="muted small" style="text-align:center;margin:6px 0 0">${V.allPlaced ? "Everyone has an answer placed." : "Available once everyone has placed an answer."} ${V.answerCount}/${V.players.length} locked.</p>`;
+    if (isLeader || V.isHost) act += `<button class="btn block" id="pdropb" style="margin-top:8px" ${V.allPlaced || V.isHost ?"":"disabled"}>Start placing now</button>
+      <p class="muted small" style="text-align:center;margin:6px 0 0">${V.answerCount}/${V.plotterCount || V.players.length} locked in.</p>`;
     patch("#p-act", act);
     const pl = $("#plockb"); if (pl && t) t.oninput = (e => { drafts.ptext = e.target.value; pl.disabled = !(e.target.value.trim() && a && a.x); clearTimeout(t._tt); t._tt = setTimeout(() => psend({ t:"answer", text:drafts.ptext }), 350); });
     return;
   }
-  if (ph === "pvote"){
-    patch("#v-cat", topicHTML(cat) + `<div style="margin-top:10px">${axesHTML(cat)}</div>`);
-    const items = V.answers.map(a => ({ x:a.x, y:a.y, color: a.mine ? me.color : "#2b2e36", html:`<span class="nm"><b>${a.n}</b></span>`, mine:a.mine }));
-    patch("#v-grid", gridHTML({ cat, items, mode:"plain" }));
-    const opts = V.answers.filter(a => !a.mine);
-    patch("#v-best", opts.map(a => `<button data-vbest="${a.id}" class="${V.myVote===a.id?"on":""}"><b>${a.n}</b> ${esc(a.text)} <span class="muted">${a.x}, ${a.y}</span></button>`).join("") || `<p class="muted">No other answers to vote on.</p>`);
-    patch("#v-hot", opts.map(a => `<button data-vhot="${a.id}" class="${V.myHot===a.id?"on hot":""}"><b>${a.n}</b> ${esc(a.text)}</button>`).join("") + `<button data-vhot="none" class="${!V.myHot?"on":""}">No pick</button>`);
-    patch("#v-end", (isLeader || V.isHost) ? `<button class="btn block" id="vendb">End voting (${V.voteCount}/${V.voterCount})</button>` : `<p class="muted small" style="text-align:center;margin:0">${V.voteCount}/${V.voterCount} voted</p>`);
+  if (ph === "place"){
+    patch("#g-cat", topicHTML(cat) + `<div style="margin-top:10px">${axesHTML(cat)}</div>`);
+    const todo = V.answers.filter(a => !a.mine), G = V.myGuesses || {};
+    if (!placeSel || !todo.some(a => a.id === placeSel)) placeSel = (todo.find(a => !G[a.id]) || todo[0] || {}).id || null;
+    const sel = todo.find(a => a.id === placeSel), done = todo.filter(a => G[a.id]).length;
+    patch("#g-pick", `<div class="label" style="margin:0 0 4px">${V.myLocked ? "Locked in" : sel ? `Place answer ${sel.n} of ${V.answers.length}` : "Nothing to place"}</div>
+      <div class="pick-ans">${sel ? `“${esc(sel.text)}”` : ""}</div>
+      <div class="pickrow">${V.answers.map(a => `<button data-pick="${a.id}" class="${a.mine?"mine":""} ${G[a.id]?"set":""} ${a.id===placeSel?"on":""}" ${a.mine?"disabled":""} style="${a.mine?`background:${me.color};color:${textOn(me.color)}`:""}" aria-label="Answer ${a.n}">${a.mine ? avSvg(me.av) : a.n}</button>`).join("")}</div>
+      <p class="muted small" style="margin:8px 0 0">Tap a number to pick an answer, then tap the grid.${V.myAnswer ? " Your own answer is on the board for reference." : ""}</p>`);
+    const items = todo.filter(a => G[a.id]).map(a => ({ x:G[a.id][0], y:G[a.id][1], color: a.id === placeSel ? "#111318" : "#5b6574", html:`<span class="nm"><b>${a.n}</b></span>`, mine: a.id === placeSel }));
+    if (V.myAnswer) items.push({ x:V.myAnswer.x, y:V.myAnswer.y, color:me.color, html:`<span class="nm">${avSvg(me.av)}</span>` });
+    patch("#g-grid", gridHTML({ cat, items, mode:"plain", clickable: !V.myLocked }));
+    let act = V.myLocked
+      ? `<div class="card row" style="justify-content:space-between"><span class="badge ok">${ic("check")} ${done}/${todo.length} placed and locked</span><button class="btn sm" id="gunlockb">Change</button></div>`
+      : `<button class="btn primary lg block" id="glockb" ${done ? "" : "disabled"}>${ic("check")} ${done < todo.length ? `Lock in (${done}/${todo.length} placed)` : "Lock in my answers"}</button>`;
+    if (isLeader || V.isHost) act += `<button class="btn block" id="gdropb" style="margin-top:8px" ${V.allGuessed || V.isHost ? "" : "disabled"}>Start the reveal</button>
+      <p class="muted small" style="text-align:center;margin:6px 0 0">${V.lockCount}/${V.placerCount} locked in.</p>`;
+    patch("#g-act", act);
+    return;
+  }
+  if (ph === "preveal"){
+    const k = V.rstep, r = V.revealed[k], ans = V.answers.find(a => a.id === r.id) || { text:"" }, au = players[r.id] || { name:"?", color:"#5b6574", av:"fox" };
+    const imp = revealImpact([r.x, r.y], RULES.plotPre) / 1000, mine = r.id === V.you, d = r.dist[V.you], gain = (r.gains||{})[V.you] || 0;
+    const line = mine ? `That’s yours! ${Object.keys(r.guesses).filter(q => r.dist[q] <= 1).length} of ${Object.keys(r.guesses).length} landed close.${r.bonus ? ` Bonus +${r.bonus}.` : ""}`
+      : d === undefined ? "You didn’t place this one." : d === 0 ? "Exact square!" : d === 1 ? "One square away." : d === 2 ? "Two squares away." : `${d} squares away.`;
+    const box = $("#pv-box"), key = "s" + k;
+    if (box && box.dataset.k !== key){
+      box.dataset.k = key;
+      box.innerHTML = `<div class="label">Answer ${k+1} of ${V.answers.length}</div><div class="pick-ans big">“${esc(ans.text)}”</div>
+        <div class="late-in" style="animation-delay:${imp+.1}s"><div class="byline">${chipFor(au,"sm")} by ${esc(au.name)} · ${r.x}, ${r.y}</div>
+        <div class="pts" style="color:${gain?"var(--ok)":"var(--faint)"}">+${gain}</div><p class="muted" style="margin:4px 0 0">${line}</p></div>`;
+      const pm = pmap();
+      $("#pv-grid").innerHTML = gridHTML({ cat, target:[r.x, r.y], items: plotMapItems(V.revealed.map(q => ({ id:q.id, x:q.x, y:q.y, guesses:q.guesses })), id => (V.answers.find(a => a.id === id)||{}).text || "", pm, k, true), mode:"reveal", drop:true, pre:RULES.plotPre });
+    }
+    patch("#pv-next", (isLeader || V.isHost) ? `<button class="btn primary lg block" id="pvnextb">${k >= V.answers.length-1 ? "Round results" : "Next answer"} ${ic("arrowr")}</button>`
+      : `<p class="muted small" style="text-align:center;margin:0">The next answer comes up by itself.</p>`);
     return;
   }
   if (ph === "presult"){
-    const T = V.tally || { votes:{}, hot:{}, top:[], hotTop:[], nailed:[] }, gain = (V.gains && V.gains[V.you]) || 0;
-    const mineA = V.answers.find(a => a.mine), myVotes = mineA ? (T.votes[mineA.id]||0) : 0;
-    patch("#pr-box", `<div class="label">Round results</div><div class="pts" style="color:${gain?"var(--ok)":"var(--faint)"}">+${gain}</div>
-      <p class="muted" style="margin:6px 0 0">${mineA ? `“${esc(mineA.text)}” got ${myVotes} vote${myVotes===1?"":"s"}.` : "You didn’t place an answer."}${T.top.includes(V.myVote) ? ` You backed the winner (+${RULES.plot.pickedWinner}).` : ""}</p>`);
-    const items = V.answers.map(a => { const p = players[a.author] || { color:"#2b2e36" };
-      return { x:a.x, y:a.y, color:p.color, html:`<span class="nm">${avSvg(p.av||"fox")}</span>`, mine:a.mine, chips: Array.from({length:T.votes[a.id]||0}, () => ({ color:"#fff" })) }; });
-    const pg = $("#pr-grid"); if (pg && !pg.dataset.done){ pg.innerHTML = gridHTML({ cat, items, mode:"plain" }); pg.dataset.done = "1"; }
-    const rank = V.answers.slice().sort((a,b)=>(T.votes[b.id]||0)-(T.votes[a.id]||0));
-    patch("#pr-list", `<div class="label">Best placed</div>` + rank.map((a,k) => { const p = players[a.author]; const n = T.votes[a.id]||0;
-      return `<div class="sr"><div class="rk">${k+1}</div>${p?chipFor(p,"sm"):""}<div class="nm">${esc(a.text)}<small>${p?esc(p.name):""}</small></div>
-        <span>${T.nailed.includes(a.id)?`<span class="badge bonus">Nailed it</span> `:""}${T.hotTop.includes(a.id)?`<span class="badge hot">Hot take</span> `:""}<span class="badge">${n}</span></span><div class="sc">+${(V.gains||{})[a.id]||0}</div></div>`; }).join(""));
+    const gains = V.roundGains || V.gains || {}, gain = gains[V.you] || 0, pm = pmap();
+    const mineR = (V.revealed||[]).find(r => r.id === V.you);
+    const authorPts = mineR ? (mineR.gains[V.you]||0) : 0;
+    patch("#pr-box", `<div class="label">This round</div><div class="pts" style="color:${gain?"var(--ok)":"var(--faint)"}">+${gain}</div>
+      <p class="muted" style="margin:6px 0 0">${mineR ? `${authorPts} from people finding your answer, ${gain - authorPts} from your guesses.` : (V.answers||[]).length ? "Your points came from your guesses." : "Not enough answers this round."}</p>`);
+    const pg = $("#pr-grid");
+    if (pg && !pg.dataset.done){ pg.innerHTML = gridHTML({ cat, items: plotMapItems((V.revealed||[]).map(r => ({ id:r.id, x:r.x, y:r.y, guesses:{} })), () => "", pm, -1, true), mode:"plain" }); pg.dataset.done = "1"; }
+    patch("#pr-list", `<div class="label">The answers</div>` + (V.revealed||[]).map(r => { const p = pm[r.id], a = (V.answers||[]).find(x => x.id === r.id) || {};
+      const ds = Object.values(r.dist), avg = ds.length ? ds.reduce((s,c)=>s+c,0)/ds.length : null;
+      return `<div class="sr">${p?chipFor(p,"sm"):"<div></div>"}<div class="nm" style="grid-column:span 2">${esc(a.text||"")}<small>${p?esc(p.name):""} · ${r.x}, ${r.y}</small></div>
+        <span class="badge">${avg === null ? "no guesses" : `avg ${avg.toFixed(1)} away`}</span><div class="sc">+${r.gains[r.id]||0}</div></div>`; }).join(""));
     patch("#rv-next", nextButton(me, isLeader));
     patch("#stand", standingsHTML(V.players, V.gains, V.leader, V.you));
   }
@@ -1241,6 +1681,145 @@ function voteItems(forLeader){
 }
 
 /* =====================================================================
+   ONE DEVICE (pass and play)
+   The same host engine runs with every player plugged in locally. The clue giver takes the device
+   to see the secret square, then it goes in the middle: tap your name, tap a square.
+   ===================================================================== */
+let localActive = null, localShownTurn = -1, localClue = "", localIdeas = null, localIdeaPicked = null;
+const localConn = pid => ({ pid, open:true, local:true, send: m => { if (m && m.t === "error") toast(m.msg); }, close(){} });
+function startLocal(resume){
+  hostKind = "local"; mode = "host";
+  if (!resume){ H = freshHost(); H.code = "LOCAL"; stat("host-local"); } else upgradeSaved();
+  H.settings.game = "classic";
+  conns.clear(); H.players.forEach(p => conns.set(p.pid, localConn(p.pid)));
+  store.set("cgo.hostKind", "local"); saveHost(); requestWake();
+  clearInterval(hostTickT); hostTickT = setInterval(hostTick, 250);
+  hostBroadcast();
+}
+function localAddPlayer(raw){
+  const name = String(raw || "").trim().slice(0,16);
+  if (!name) return toast("Type a name.");
+  if (H.players.length >= 12) return toast("12 players max.");
+  if (H.players.some(p => p.name.toLowerCase() === name.toLowerCase())) return toast(`${name} is already playing.`);
+  const p = { pid:"L" + Math.random().toString(36).slice(2,9), name, color:freeColor(), av:freeAv(), score:0 };
+  H.players.push(p); conns.set(p.pid, localConn(p.pid)); sfx.join(); hostBroadcast();
+}
+function localCycle(pid, field){
+  const p = P(pid); if (!p) return;
+  const list = field === "av" ? AV_KEYS : [...new Set(DEFAULT_ORDER.concat(COLORS))];
+  const used = new Set(H.players.filter(q => q !== p).map(q => q[field]));
+  const i = list.indexOf(p[field]);
+  for (let k=1; k<=list.length; k++){ const v = list[(i+k) % list.length]; if (!used.has(v)){ p[field] = v; break; } }
+  hostBroadcast();
+}
+function renderLocalLobby(){
+  if (!$("#local-shell")){
+    $("#app").innerHTML = `<section class="lobby" id="local-shell">
+      <div class="stack" style="min-width:0">
+        <div class="card"><div class="row" style="justify-content:space-between;flex-wrap:nowrap">${brand()}<span class="badge">One device</span></div>
+          <p class="muted" style="margin:10px 0 14px;line-height:1.45">Add everyone who’s playing. Each turn, pass this device to the clue giver so they can see the secret square, then set it in the middle for guessing.</p>
+          <form class="row" id="laddf" style="flex-wrap:nowrap"><input type="text" id="lname" maxlength="16" placeholder="Player name" autocomplete="off" enterkeyhint="done"><button class="btn primary" type="submit">${ic("plus")} Add</button></form>
+          <div class="label" id="lpcount" style="margin-top:16px"></div><div class="plist" id="lplayers"></div>
+          <p class="muted small" style="margin:8px 0 0">Tap a character or a color to change it.</p></div>
+        <button class="btn primary lg block" id="start"></button>
+        <button class="btn block" id="endhost">Quit</button>
+      </div>
+      <div class="stack" style="min-width:0">
+        <div class="card"><div class="label">Settings</div><div id="lsettings"></div></div>
+        <div class="card" id="lcustom"></div>
+      </div></section>`;
+    $("#laddf").onsubmit = e => { e.preventDefault(); const inp = $("#lname"); localAddPlayer(inp.value); inp.value = ""; inp.focus(); };
+    $("#start").onclick = () => { tone(1,.01); hostAction("start"); };
+    armTwoTap($("#endhost"), "Tap again to quit", closeRoom);
+    $("#lplayers").addEventListener("click", e => {
+      const k = e.target.closest("[data-kick]"); if (k) return kickPlayer(k.dataset.kick);
+      const a = e.target.closest("[data-restyle]"); if (a) return localCycle(a.dataset.restyle, "av");
+      const c = e.target.closest("[data-recolor]"); if (c) return localCycle(c.dataset.recolor, "color");
+    });
+    $("#lcustom").innerHTML = customHTML();
+  }
+  patch("#lpcount", `Players · ${H.players.length}/12`);
+  patch("#lplayers", H.players.map(p => `<div class="pl"><button class="restyle" data-restyle="${p.pid}" aria-label="Change ${esc(p.name)}’s character">${chipFor(p)}</button>${esc(p.name)}
+      <button class="swatch" data-recolor="${p.pid}" style="background:${p.color}" aria-label="Change ${esc(p.name)}’s color"></button>
+      <button class="kick" data-kick="${p.pid}" aria-label="Remove ${esc(p.name)}">${ic("x")}</button></div>`).join("")
+    || `<div class="empty">No players yet. Add at least 2.</div>`);
+  patch("#lsettings", settingsHTML());
+  patch("#customlist", customListHTML());
+  const lc = $("#lcustom"); if (lc && (!!H.custom.length) !== !!lc.querySelector(".customnote")) lc.innerHTML = customHTML();
+  const can = H.players.length >= 2, st = $("#start");
+  st.disabled = !can; st.innerHTML = can ? `Start with ${H.players.length} players ${ic("arrowr")}` : "Add at least 2 players";
+}
+const passOverlay = L => `<div class="overlay"><div class="ov-in"><div class="ov-ic">${ic("eyeoff")}</div>
+  <div class="label" style="margin:0">Everyone else, look away</div>
+  <h1 style="color:${L.color}">${chipFor(L)} ${esc(L.name)}</h1>
+  <p class="muted">Take the device. You’re the clue giver this turn.</p>
+  <button class="btn primary lg" id="lshow">${ic("eye")} Show me the secret square</button>
+  <button class="btn sm" id="lskip">Skip ${esc(L.name)}’s turn</button></div></div>`;
+function localPickSide(L){
+  const topics = allTopics();
+  return `<div class="card"><div class="label">${esc(L.name)} · your secret square</div>
+    <div class="secret"><span class="smark"></span><div class="c">${H.target[0]}, ${H.target[1]}</div>
+      <button class="btn sm" data-lact="square" style="margin-left:auto">${ic("shuffle")} New square</button></div>
+    <p class="muted small" style="margin:10px 0;line-height:1.45">${H.settings.pick ? "Tap the grid to move your square. " : ""}Shuffle the topic or scales until you like them, think of something that belongs on your square, then hide it and say your clue.</p>
+    <div class="rr"><button class="btn sm" data-lact="rb">${ic("shuffle")} Both scales</button><button class="btn sm" data-lact="rt">${ic("dice")} New topic</button></div>
+    <select id="ltsel" style="margin-top:8px">${topics.map((t,i)=>`<option value="${i}" ${i===H.cat.t?"selected":""}>${esc(t.name)}</option>`).join("")}</select>
+    <input type="text" id="lclue" maxlength="60" placeholder="Type the clue (optional)" value="${esc(localClue)}" style="margin-top:8px">
+    ${H.settings.ideas ? `<div style="margin-top:8px">${ideaBoxHTML(allTopics()[H.cat.t].name, localIdeas,
+      localIdeaPicked ? `Now tap the grid to put “${esc(localIdeaPicked)}” where it belongs. Your square moves there.` : "Tap one to use it as your clue.")}</div>` : ""}
+    <button class="btn primary lg block" id="lgo" style="margin-top:12px">${ic("eyeoff")} Hide square &amp; start guessing</button></div>`;
+}
+function localGuessSide(timer){
+  const S = H.settings, gs = guesserPids(), done = gs.filter(q => H.votes[q]).length, secret = S.vote === "secret";
+  if (!gs.includes(localActive)) localActive = gs.find(q => !H.votes[q]) || gs[0];
+  return `<div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:6px"><div class="label" style="margin:0">Guessing · ${done}/${gs.length}</div>${H.deadline ? timer : ""}</div>
+    <p class="muted small" style="margin:0 0 10px;line-height:1.45">Tap your name, then tap a square. Tap another square to move it.${S.vote==="claim" ? " One player per square." : ""}${secret ? " Guesses stay hidden until the reveal." : ""}</p>
+    <div class="gl">${gs.map(q => { const p = P(q), v = H.votes[q];
+      const st = v ? (secret ? `${ic("check")} In` : `${ic("check")} ${v.x}, ${v.y}`) : q === localActive ? "Tap a square" : "Waiting";
+      return `<button class="gp ${q===localActive?"active":""} ${v?"done":""}" data-gp="${q}" style="--pc:${p.color}">${chipFor(p,"sm")}<span class="gn">${esc(p.name)}</span><span class="st">${st}</span></button>`; }).join("")}</div>
+    <button class="btn primary lg block" id="drop" style="margin-top:12px" ${done?"":"disabled"}>${done < gs.length ? `Reveal early (${done}/${gs.length})` : "Reveal the answer"}</button></div>`;
+}
+function localStartGuessing(){
+  if (H.phase !== "pick") return;
+  const S = H.settings;
+  Object.assign(H, { phase:"guess", clue:localClue.trim().slice(0,60), votes:{}, bets:{}, readUntil:null, deadline: S.limit ? now() + S.limit*1000 : null });
+  localActive = null; localClue = ""; sfx.go(); hostBroadcast();
+}
+document.addEventListener("click", e => {
+  if (hostKind !== "local" || !H) return;
+  const lead = conns.get(leaderPid());
+  if (e.target.closest("#lshow")){ localShownTurn = H.turn; return renderHostScreen(); }
+  if (e.target.closest("#lskip")) return skipTurn();
+  if (H.phase === "pick"){
+    if (e.target.closest("#lgo")){ const cl = $("#lclue"); if (cl) localClue = cl.value; return localStartGuessing(); }
+    // Suggestions
+    const name = allTopics()[H.cat.t].name;
+    if (e.target.closest("[data-idea-open],[data-idea-more]")){ const cl = $("#lclue"); if (cl) localClue = cl.value; localIdeas = ideasFor(name, 6, localIdeas || []); return renderHostScreen(); }
+    if (e.target.closest("[data-idea-close]")){ localIdeas = null; return renderHostScreen(); }
+    const idea = e.target.closest("[data-idea]");
+    if (idea){ localClue = idea.dataset.idea; localIdeaPicked = idea.dataset.idea; return renderHostScreen(); }
+    const a = e.target.closest("[data-lact],[data-act]");
+    if (a){ const cl = $("#lclue"); if (cl) localClue = cl.value;
+      if (a.dataset.lact === "rt" || a.dataset.act === "rt") { localIdeas = null; localIdeaPicked = null; }   // new topic, new ideas
+      return onHostMsg(lead, { t:"act", a: a.dataset.lact || a.dataset.act }); }
+    const cell = e.target.closest(".cell");
+    if (cell && (H.settings.pick || localIdeaPicked)){ const cl = $("#lclue"); if (cl) localClue = cl.value;
+      return onHostMsg(lead, H.settings.pick ? { t:"act", a:"cell", x:+cell.dataset.x, y:+cell.dataset.y } : { t:"ideasq", x:+cell.dataset.x, y:+cell.dataset.y }); }
+    return;
+  }
+  if (H.phase === "guess"){
+    const gp = e.target.closest("[data-gp]"); if (gp){ localActive = gp.dataset.gp; return renderHostScreen(); }
+    const cell = e.target.closest(".cell"); if (!cell) return;
+    const who = localActive; if (!who) return toast("Tap your name first.");
+    const had = !!H.votes[who];
+    onHostMsg(conns.get(who), { t:"vote", x:+cell.dataset.x, y:+cell.dataset.y });
+    // first guess placed: hand the board to the next person who hasn't guessed
+    if (H.votes[who] && !had){ const nxt = guesserPids().find(q => !H.votes[q]); if (nxt) localActive = nxt; }
+    renderHostScreen();
+  }
+});
+
+/* =====================================================================
    LANDING
    ===================================================================== */
 let mode = "landing";   // landing | host | join | phone
@@ -1249,20 +1828,27 @@ function renderLanding(){
   const saved = store.get("cgo.host"), savedKind = store.get("cgo.hostKind");
   $("#app").innerHTML = `<section class="landing">
     ${brand()}
-    <p class="lead">Give a clue, find the square. Everyone plays from their own phone.</p>
-    <div class="choices three">
+    <p class="lead">Give a clue, find the square. Play on everyone’s phones, or pass one device around.</p>
+    <div class="choices">
       <button class="choice" id="hostb"><div class="ic">${ic("tv2")}</div><b>Host on a big screen</b><span>An iPad or TV everyone can see shows the board and the room code.</span></button>
       <button class="choice" id="playb"><div class="ic">${ic("users")}</div><b>Host and play</b><span>No big screen? Start the room on your phone and play along. Everyone sees the board on their own phone.</span></button>
       <button class="choice" id="joinb2"><div class="ic">${ic("mobile")}</div><b>Join with a code</b><span>Type the 4-letter code from the host’s screen.</span></button>
+      <button class="choice" id="localb"><div class="ic">${ic("dice")}</div><b>Play on this device</b><span>No phones needed. Pass it to each clue giver, then put it in the middle for guessing.</span></button>
     </div>
-    ${saved && saved.players && saved.players.length ? `<div class="card row" style="margin-top:16px;justify-content:space-between"><div><b>Room ${esc(saved.code)}</b> <span class="muted">· ${saved.players.length} players${saved.phase!=="lobby"?" · game in progress":""}</span></div><button class="btn primary" id="resume">Resume hosting</button></div>` : ""}
+    ${saved && saved.players && saved.players.length ? `<div class="card row" style="margin-top:16px;justify-content:space-between"><div><b>${savedKind === "local" ? "One-device game" : `Room ${esc(saved.code)}`}</b> <span class="muted">· ${saved.players.length} players${saved.phase!=="lobby"?" · game in progress":""}</span></div><button class="btn primary" id="resume">${savedKind === "local" ? "Resume" : "Resume hosting"}</button></div>` : ""}
   </section>`;
   $("#hostb").onclick = () => { mode = "host"; tone(1,.01); startHosting("screen", false); };
+  $("#localb").onclick = () => { tone(1,.01); startLocal(false); };
+  if (typeof Peer === "undefined"){
+    const off = () => toast("Couldn’t load the online connection. Check this device is online and reload, or play on this device.");
+    ["#hostb","#playb","#joinb2"].forEach(s => { const b = $(s); if (b){ b.onclick = off; b.style.opacity = .5; } });
+  }
   $("#playb").onclick = () => renderJoin(null, true);
   $("#joinb2").onclick = () => renderJoin();
   const r = $("#resume"); if (r) r.onclick = () => {
     H = saved; tone(1,.01);
-    if (savedKind === "play"){ PH.pid = H.hostPid; store.set("cgo.pid", PH.pid, "session"); startHosting("play", true); }
+    if (savedKind === "local") startLocal(true);
+    else if (savedKind === "play"){ PH.pid = H.hostPid; store.set("cgo.pid", PH.pid, "session"); startHosting("play", true); }
     else { mode = "host"; startHosting("screen", true); }
   };
 }
@@ -1271,14 +1857,14 @@ function renderLanding(){
 window.addEventListener("hashchange", () => {
   const c = location.hash.slice(1).toUpperCase().replace(/[^A-Z]/g,"");
   if (c.length !== 4 || hostKind || (mode === "phone" && c === PH.code && phoneConnected)) return;
-  try { if (phoneConn) phoneConn.close(); } catch(e){}
-  phoneConnected = false; everJoined = false; V = null; phoneKey = ""; PH.code = c; renderJoin();
+  stopPhoneConn();
+  everJoined = false; V = null; phoneKey = ""; PH.code = c; renderJoin();
 });
 
 /* ---------------- boot ---------------- */
 (function boot(){
   if (typeof Peer === "undefined"){
-    $("#app").innerHTML = `<section class="landing"><div style="display:flex;justify-content:center">${brand()}</div><p class="lead">Couldn’t load the connection library. Check that this device is online, then reload the page.</p></section>`;
+    renderLanding();   // offline: one-device play still works (see the end of renderLanding)
     return;
   }
   const hashCode = location.hash.slice(1).toUpperCase().replace(/[^A-Z]/g,"");
